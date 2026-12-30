@@ -1,0 +1,63 @@
+PLUGIN_YANDEXCONNECT
+	EN	Yandex Connect
+	RU	Яндекс Музыка Connect
+
+PLUGIN_YANDEXCONNECT_DESC
+	EN	Yandex Music Connect for LMS players (Ynison). The Yandex Music app controls the player; audio streams through a local helper. Experimental.
+	RU	Яндекс Музыка Connect для плееров LMS (Ynison). Приложение Яндекс.Музыки управляет плеером, звук идёт через локальный helper. Экспериментально.
+
+PLUGIN_YANDEXCONNECT_ENABLED
+	EN	Enable plugin
+	RU	Включить плагин
+
+PLUGIN_YANDEXCONNECT_DEVICE_NAME
+	EN	Device name in the Yandex Music app
+	RU	Имя устройства в приложении Яндекс.Музыки
+
+PLUGIN_YANDEXCONNECT_QUALITY
+	EN	Stream quality
+	RU	Качество потока
+
+PLUGIN_YANDEXCONNECT_QUALITY_PREFER_LOSSLESS
+	EN	Prefer lossless (fallback visible)
+	RU	Предпочитать lossless (замена видна)
+
+PLUGIN_YANDEXCONNECT_QUALITY_LOSSLESS_ONLY
+	EN	Lossless only
+	RU	Только lossless
+
+PLUGIN_YANDEXCONNECT_QUALITY_AUTO
+	EN	Auto
+	RU	Авто
+
+PLUGIN_YANDEXCONNECT_ENV_CHECK
+	EN	Check environment
+	RU	Проверить окружение
+
+PLUGIN_YANDEXCONNECT_RECONNECT
+	EN	Restart helper
+	RU	Перезапустить helper
+
+PLUGIN_YANDEXCONNECT_RELEASE
+	EN	Release player
+	RU	Освободить плеер
+
+PLUGIN_YANDEXCONNECT_SAVE
+	EN	Apply
+	RU	Применить
+
+PLUGIN_YANDEXCONNECT_HELPER_STATUS
+	EN	Helper status
+	RU	Состояние helper
+
+PLUGIN_YANDEXCONNECT_HELPER_VERSION
+	EN	Helper version
+	RU	Версия helper
+
+PLUGIN_YANDEXCONNECT_DEVICE_ID
+	EN	Device ID
+	RU	ID устройства
+
+PLUGIN_YANDEXCONNECT_RESULT
+	EN	Result
+	RU	Результат

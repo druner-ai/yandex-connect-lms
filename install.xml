@@ -1,0 +1,18 @@
+<?xml version='1.0' standalone='yes'?>
+<extension>
+	<name>PLUGIN_YANDEXCONNECT</name>
+	<module>Plugins::YandexConnect::Plugin</module>
+	<title>Yandex Connect</title>
+	<version>0.0.10</version>
+	<type>2</type>
+	<targetApplication>
+		<id>SqueezeCenter</id>
+		<minVersion>8.0</minVersion>
+		<maxVersion>*</maxVersion>
+	</targetApplication>
+	<optionsURL>plugins/YandexConnect/settings/basic.html</optionsURL>
+	<creator>Andrei Tochenyi</creator>
+	<email>druner@gmail.com</email>
+	<desc lang="EN">Yandex Music Connect for LMS players (Ynison). App controls the player; audio streams via local helper.</desc>
+	<desc lang="RU">Яндекс Музыка Connect для плееров LMS (Ynison). Приложение управляет плеером, звук идёт через локальный helper.</desc>
+</extension>

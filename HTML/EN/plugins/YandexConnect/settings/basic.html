@@ -1,0 +1,76 @@
+[% PROCESS settings/header.html %]
+
+[% WRAPPER setting title="PLUGIN_YANDEXCONNECT_DESC" desc="" %]
+	<div class="warningMessage">[% "PLUGIN_YANDEXCONNECT_DESC" | string %]</div>
+[% END %]
+
+[% WRAPPER settingSection %]
+[% WRAPPER settingGroup title="PLUGIN_YANDEXCONNECT" desc="" %]
+
+	[% WRAPPER setting title="PLUGIN_YANDEXCONNECT_ENABLED" desc="" %]
+		<input type="checkbox" name="enabled" id="enabled" value="1" [% IF prefs.enabled %]checked="checked"[% END %]>
+		<label for="enabled">[% "PLUGIN_YANDEXCONNECT_ENABLED" | string %]</label>
+	[% END %]
+
+	[% WRAPPER setting title="PLUGIN_YANDEXCONNECT_DEVICE_NAME" desc="" %]
+		<input type="text" class="stdedit" name="device_name" value="[% prefs.device_name | html %]" size="30">
+	[% END %]
+
+	[% WRAPPER setting title="PLUGIN_YANDEXCONNECT_QUALITY" desc="" %]
+		<select class="stdedit" name="quality" id="quality">
+			<option value="prefer_lossless" [% IF prefs.quality == 'prefer_lossless' %]selected[% END %]>[% "PLUGIN_YANDEXCONNECT_QUALITY_PREFER_LOSSLESS" | string %]</option>
+			<option value="lossless_only" [% IF prefs.quality == 'lossless_only' %]selected[% END %]>[% "PLUGIN_YANDEXCONNECT_QUALITY_LOSSLESS_ONLY" | string %]</option>
+			<option value="auto" [% IF prefs.quality == 'auto' %]selected[% END %]>[% "PLUGIN_YANDEXCONNECT_QUALITY_AUTO" | string %]</option>
+		</select>
+	[% END %]
+
+	[% WRAPPER setting title="Player" desc="" %]
+		<select class="stdedit" name="player" id="player">
+			<option value="">— [% "PLUGIN_YANDEXCONNECT_RELEASE" | string %] —</option>
+			[% FOREACH pl IN players %]
+			<option value="[% pl.id %]" [% IF selected_player == pl.id %]selected[% END %]>[% pl.name %]</option>
+			[% END %]
+		</select>
+	[% END %]
+
+	[% IF helper_status.match('fixture|running') %]
+	[% WRAPPER setting title="P0-C test" desc="" %]
+		<select class="stdedit" name="fixture_item" id="fixture_item">
+			<option value="q1">q1 — FLAC 16/44.1</option>
+			<option value="q2">q2 — FLAC 24/96</option>
+			<option value="q3">q3 — MP3 320</option>
+		</select>
+		<input type="submit" name="play_fixture" class="stdclick" value="Play fixture (yc://)">
+	[% END %]
+	[% END %]
+
+[% END %]
+[% END %]
+
+[% WRAPPER settingSection %]
+[% WRAPPER settingGroup title="PLUGIN_YANDEXCONNECT_HELPER_STATUS" desc="" %]
+	<div class="prefDesc">[% helper_status %]</div>
+	<div class="prefDesc">[% "PLUGIN_YANDEXCONNECT_HELPER_VERSION" | string %]: [% helper_version %]</div>
+	<div class="prefDesc">[% "PLUGIN_YANDEXCONNECT_DEVICE_ID" | string %]: [% device_id %]</div>
+[% END %]
+[% END %]
+
+[% IF env_check_result %]
+[% WRAPPER settingSection %]
+[% WRAPPER settingGroup title="PLUGIN_YANDEXCONNECT_RESULT" desc="" %]
+	<div class="prefDesc"><pre>[% env_check_result %]</pre></div>
+[% END %]
+[% END %]
+[% END %]
+
+[% WRAPPER settingSection %]
+[% WRAPPER settingGroup title="" desc="" %]
+	<input type="hidden" name="rand" value="[% rand %]">
+	<input type="submit" name="env_check" class="stdclick" value="[% "PLUGIN_YANDEXCONNECT_ENV_CHECK" | string %]">
+	<input type="submit" name="reconnect" class="stdclick" value="[% "PLUGIN_YANDEXCONNECT_RECONNECT" | string %]">
+	<input type="submit" name="release_player" class="stdclick" value="[% "PLUGIN_YANDEXCONNECT_RELEASE" | string %]">
+	<input type="submit" name="saveSettings" class="stdclick" value="[% "PLUGIN_YANDEXCONNECT_SAVE" | string %]">
+[% END %]
+[% END %]
+
+[% PROCESS settings/footer.html %]

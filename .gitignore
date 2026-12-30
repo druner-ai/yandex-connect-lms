@@ -1,0 +1,6 @@
+Plugins/
+packaging/stage/
+packaging/*.zip
+helper/yandex-connect
+testing/lms-state/
+testing/lyrionmusicserver-9.0.3.tgz
