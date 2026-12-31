@@ -414,6 +414,18 @@ sub on_helper_event {
 		# P1: reconcile with the cloud queue; for fixtures this is the
 		# provider-side observation of what should be playing.
 		$cloudActive = $msg->{data}->{active} ? 1 : 0;
+	} elsif ($op eq 'ready') {
+		# Helper restarted: re-check auth state. A token may have been
+		# obtained earlier (or on another machine of the same install):
+		# authorized -> reconnect the Ynison channel.
+		Plugins::YandexConnect::Supervisor::rpc('auth.status', {}, sub {
+			my ($res, $err) = @_;
+			if (!$err && $res->{state} && $res->{state} eq 'authorized') {
+				$log->info("ready: existing token found, connecting ynison");
+				set_state('NEED_AUTH') if $state eq 'OFF';
+				Plugins::YandexConnect::Supervisor::rpc('ynison.connect', {}, sub {});
+			}
+		});
 	} elsif ($op eq 'connection') {
 		$cloudActive = $msg->{data}->{connected} ? 1 : 0;
 		set_state($cloudActive ? 'CONNECTING' : 'IDLE');

@@ -206,12 +206,19 @@ func (h *helper) cmdAuth(req *request) {
 			h.sendResponse(req, true, map[string]any{"state": "fixture", "account": "test-fixture"}, nil)
 		} else if mode == "fixture_error" {
 			h.sendResponse(req, true, map[string]any{"state": "fixture_error", "error": h.fixtureModeError()}, nil)
+		} else if h.loadTokens() != nil {
+			h.sendResponse(req, true, map[string]any{"state": "authorized"}, nil)
 		} else {
 			h.sendResponse(req, true, map[string]any{"state": "none"}, nil)
 		}
 	case "auth.begin":
 		if mode == "fixture" {
-			h.sendResponse(req, true, map[string]any{"state": "fixture"}, nil)
+			// OAuth sign-in is orthogonal to the audio provider mode, but a
+			// fixture stand's playback must never touch the real provider;
+			// auth.begin reaching oauth.yandex.ru from fixture mode is
+			// explicitly refused (no fixture->live fallback, ever).
+			h.sendResponse(req, false, nil, &ipcError{Code: "AUTH_IN_FIXTURE_MODE",
+				Detail: "fixture stand: sign-in disabled; use a release build"})
 		} else if h.fixtureErr != "" {
 			h.sendResponse(req, false, nil, h.fixtureModeError())
 		} else {
