@@ -126,3 +126,7 @@ SHA-1 релизного ZIP 0.0.22 (для repo.xml): 6ea7e8285e6eb3511a1c2e43d
 | YandexConnect-0.0.23.zip | (см. make package) |
 SHA-1 релизного ZIP 0.0.23 (для repo.xml): 564d9db2e63521b43fd7fb8eeb16b1499466550d
 Фикс: account lookup с ретраем (2с) и логированием всех ошибок в stderr→LMS log.
+
+## 0.0.24 (31.12.2026) — account lookup decode fix
+SHA-1 релизного ZIP 0.0.24 (для repo.xml): 11986a7c023007a1baf65e8929022b163851e388
+Фикс: полное чтение тела account/status (1024-байтовый лимит ломал decode).

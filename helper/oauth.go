@@ -138,12 +138,8 @@ func (h *helper) fetchAccountLogin(token string) string {
 		return ""
 	}
 	defer r.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(r.Body, 1024))
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "account lookup read: %v\n", err)
-		return ""
-	}
 	if r.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(io.LimitReader(r.Body, 512))
 		fmt.Fprintf(os.Stderr, "account lookup status %d: %s\n", r.StatusCode, strings.TrimSpace(string(body)))
 		return ""
 	}
@@ -153,7 +149,9 @@ func (h *helper) fetchAccountLogin(token string) string {
 			Uid   int64  `json:"uid"`
 		} `json:"account"`
 	}
-	if err := json.Unmarshal(body, &st); err != nil {
+	// No read limit: the status response is larger than a few KiB and a
+	// truncated body fails to decode.
+	if err := json.NewDecoder(r.Body).Decode(&st); err != nil {
 		fmt.Fprintf(os.Stderr, "account lookup decode: %v\n", err)
 		return ""
 	}
