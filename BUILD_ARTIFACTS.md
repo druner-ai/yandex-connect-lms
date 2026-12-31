@@ -40,8 +40,20 @@ make repo REPO_URL=https://... # repo.xml (только при реальном 
 |---|---|
 | YandexConnect-0.0.11.zip | e45f14c3d1cb879973bede640301bdd0a03554ada5261c8df22a572aafc4d8b8 |
 | YandexConnect-0.0.11-diagnostic.zip | e14aaa957f67dab1fd5e1c480a26966e869a36414194da685a962d4c57f38a2e |
+| YandexConnect-0.0.12.zip | 6e6e19ba171748b6ddeea30f5ef6ca025fb70384314d567493e07d3e5391335c |
+| YandexConnect-0.0.12-diagnostic.zip | 4e2b5db2a4f528db90668142b0497e68cc7ac3c455f12cdeb20bade32e1f2101 |
 
-## 5. Порядок поставки
+SHA-1 релизного ZIP для repo.xml: `c1423e851f1836a046c9135032962eb26f33cb35`
+
+## 5. Дистрибуция (GitHub)
+
+- Репозиторий: https://github.com/druner-ai/yandex-connect-lms (master)
+- Релизный ZIP: https://github.com/druner-ai/yandex-connect-lms/releases/download/v0.0.12/YandexConnect-0.0.12.zip
+- LMS-репозиторий плагина (repo.xml):
+  `https://raw.githubusercontent.com/druner-ai/yandex-connect-lms/master/repo/repo.xml`
+- Процедура установки на Daphile — DEPLOY_PRODUCTION_PLAN.md
+
+## 6. Порядок поставки
 1. Стендовые тесты проходят (P0-C, IPC, прокси).
 2. Диагностический ZIP отдаётся владельцу для проверки.
 3. На рабочую Daphile ничего не устанавливается без отдельного
