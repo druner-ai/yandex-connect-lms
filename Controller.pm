@@ -68,6 +68,7 @@ my $ynisonPaused   = 0;   # server-side pause flag
 my $ynisonDurMs    = 0;
 my $ynisonReportedPaused = -1;  # last pause state we pushed back (-1 = none)
 my $ynisonItem     = '';  # handle currently driven by ynison
+my $ynisonProgressMs = 0; # last known position from the server frame
 my $ynisonStateSeen = 0;  # diag counter for throttled logging
 
 sub state        { return $state }
@@ -282,6 +283,17 @@ sub play_item {
 				$log->error("dispatch failed: $@");
 				return;
 			}
+			# Paused handoff: hold the player at the app's position and
+			# confirm the paused state to the server right away — silence
+			# here makes the app abandon the device within ~1s.
+			if ($ynisonPaused) {
+				$client->execute(['pause', '1']);
+				if ($ynisonProgressMs > 0) {
+					$client->execute(['time', int($ynisonProgressMs / 1000)]);
+				}
+				_report_to_ynison(1, $ynisonProgressMs, $ynisonDurMs)
+					if $ynisonActive && $ynisonItem;
+			}
 			set_state('DISPATCHED');
 		});
 
@@ -476,14 +488,17 @@ sub _apply_ynison_state {
 	# Throttled diag: every 10th frame, plus every active-state transition.
 	if ($ynisonStateSeen % 10 == 1 || $activeNow != $ynisonActive) {
 		my $pl = $d->{playable} || {};
-		$log->info(sprintf("ynison state #%d active=%d paused=%d playable=%s title=%s dur_ms=%s",
+		my $adid = $d->{active_device_id} || '';
+		$log->info(sprintf("ynison state #%d active=%d paused=%d playable=%s title=%s dur_ms=%s progress_ms=%s adev=%s",
 			$ynisonStateSeen, $activeNow, ($d->{paused} ? 1 : 0),
-			($pl->{playable_id} || ''), ($pl->{title} || ''), ($d->{duration_ms} || 0)));
+			($pl->{playable_id} || ''), ($pl->{title} || ''), ($d->{duration_ms} || 0),
+			($d->{progress_ms} || 0), substr($adid, 0, 8)));
 	}
 
 	$ynisonActive   = $activeNow;
 	$ynisonPaused   = $d->{paused} ? 1 : 0;
 	$ynisonDurMs    = $d->{duration_ms} || 0;
+	$ynisonProgressMs = $d->{progress_ms} || 0;
 	my $pl = $d->{playable} || {};
 	my $playableId = $pl->{playable_id} || '';
 
@@ -510,9 +525,10 @@ sub _apply_ynison_state {
 
 	# Fire on a new playable, or on any frame when the last one never
 	# actually started (e.g. the frame arrived while no player was bound).
-	# Never fire on a paused state: the app handed us a paused track, we
-	# must wait for the explicit play (paused=0) before starting.
-	if (!$ynisonPaused && $playableId && ($playableId ne $ynisonPlayable || ($ynisonItem eq '' && $state ne 'PLAYING' && $state ne 'STREAMING'))) {
+	# A paused handoff fires too: we load the item but keep it paused and
+	# confirm the state to the server, otherwise the app abandons the
+	# device within ~1s and moves playback back to the phone.
+	if ($playableId && ($playableId ne $ynisonPlayable || ($ynisonItem eq '' && $state ne 'PLAYING' && $state ne 'STREAMING'))) {
 		# The server points at a different track (or a first one).
 		$ynisonPlayable = $playableId;
 		return if $state eq 'PREPARING' || $state eq 'DISPATCHED';
@@ -523,10 +539,10 @@ sub _apply_ynison_state {
 	return unless $ynisonItem;     # nothing of ours is loaded yet
 
 	# Pause/resume mirror (only for the item we're driving).
-	if ($ynisonPaused && ($state eq 'PLAYING' || $state eq 'STREAMING')) {
+	if ($ynisonPaused && $state =~ /^(PLAYING|STREAMING|ENQUEUED|STREAM_OPENED)$/) {
 		$log->info("ynison: remote pause -> local pause");
 		$client->execute(['pause', '1']);
-	} elsif (!$ynisonPaused && ($state eq 'PAUSED')) {
+	} elsif (!$ynisonPaused && $state =~ /^(PAUSED|ENQUEUED|DISPATCHED|PREPARED|STREAM_OPENED)$/) {
 		$log->info("ynison: remote resume -> local resume");
 		$client->execute(['pause', '0']);
 	}
@@ -576,7 +592,30 @@ sub _play_ynison_track {
 			$watchClientId = $client->id;
 			$watchTries    = 0;
 			$watchLastPos  = -1;
-			$client->execute(['playlist', 'play', $playUrl]);
+			my $ok = eval {
+				# Isolate the queue: the old playlist must not survive our
+				# item, otherwise LMS auto-advances into foreign tracks
+				# (e.g. leftover Qobuz entries) when our track ends.
+				$client->execute(['playlist', 'clear']);
+				$client->execute(['playlist', 'play', $playUrl]);
+				1
+			};
+			if (!$ok || $@) {
+				set_state('FAILED');
+				$log->error("dispatch failed: $@");
+				return;
+			}
+			# Paused handoff: hold the player at the app's position and
+			# confirm the paused state to the server right away — silence
+			# here makes the app abandon the device within ~1s.
+			if ($ynisonPaused) {
+				$client->execute(['pause', '1']);
+				if ($ynisonProgressMs > 0) {
+					$client->execute(['time', int($ynisonProgressMs / 1000)]);
+				}
+				_report_to_ynison(1, $ynisonProgressMs, $ynisonDurMs)
+					if $ynisonActive && $ynisonItem;
+			}
 			set_state('DISPATCHED');
 		});
 }
