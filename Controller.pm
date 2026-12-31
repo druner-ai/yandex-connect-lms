@@ -61,6 +61,14 @@ my $watchWasLive  = 0;    # reached PLAYING at least once (for ENDED)
 my $watchArmed    = 0;    # playback watch timer scheduled
 my $watchTicks    = 0;    # diag counter
 
+# Ynison mirror state (P0-B1): last known server state + our last reply
+my $ynisonActive   = 0;   # server says our device is the active player
+my $ynisonPlayable = '';  # playable_id the server wants us to play
+my $ynisonPaused   = 0;   # server-side pause flag
+my $ynisonDurMs    = 0;
+my $ynisonReportedPaused = -1;  # last pause state we pushed back (-1 = none)
+my $ynisonItem     = '';  # handle currently driven by ynison
+
 sub state        { return $state }
 sub cloud_active { return $cloudActive }
 sub owns_lms     { return $ownsLms }
@@ -147,7 +155,11 @@ sub _playbackWatch {
 		$state, $playing, $paused, $elapsed, $watchLastPos)) if $watchTicks++ % 6 == 0;
 
 	if ($paused) {
-		set_state('PAUSED') if $state ne 'PAUSED';
+		my $wasPaused = $state eq 'PAUSED';
+		set_state('PAUSED') if !$wasPaused;
+		# report only on the transition, not on every watch tick
+		_report_to_ynison(1, int(($elapsed > 0 ? $elapsed : 0) * 1000), int($durationSec * 1000))
+			if $ynisonActive && $ynisonItem && !$wasPaused;
 		Slim::Utils::Timers::setTimer(undef, Time::HiRes::time() + 0.5, \&_playbackWatch);
 		return;
 	}
@@ -161,6 +173,8 @@ sub _playbackWatch {
 					# "started" only here: LMS plays our item and moves.
 					$log->info("started item=$watchItem url=$watchCurrent " .
 						"client=" . $watchClientId . " epoch=$epoch generation=$generation");
+					_report_to_ynison(0, int($elapsed * 1000), int($durationSec * 1000))
+						if $ynisonActive && $ynisonItem;
 				}
 			}
 			$watchLastPos = $elapsed;
@@ -172,6 +186,8 @@ sub _playbackWatch {
 		if ($watchWasLive && $durationSec > 0 && $watchLastPos >= 0
 			&& $watchLastPos >= $durationSec - 1.5) {
 			set_state('ENDED');
+			_report_to_ynison(0, int($durationSec * 1000), int($durationSec * 1000))
+				if $ynisonActive && $ynisonItem;
 			$watchClientId = '';
 			return;
 		} elsif ($watchWasLive) {
@@ -408,10 +424,129 @@ sub on_helper_event {
 		$log->info("auth_changed: $st");
 		if ($st eq 'authorized') {
 			set_state('NEED_AUTH') if $state eq 'OFF';
+			# connect the Ynison state channel (helper keeps it alive)
+			Plugins::YandexConnect::Supervisor::rpc('ynison.connect', {}, sub {});
 		} elsif ($st eq 'none') {
 			set_state('OFF') if $state eq 'NEED_AUTH';
 		}
+	} elsif ($op eq 'ynison_state') {
+		_apply_ynison_state($msg->{data});
+	} elsif ($op eq 'ynison_connection_lost') {
+		$log->warn("ynison connection lost: " . ($msg->{data}->{detail} || '?'));
+	} elsif ($op eq 'ynison_reconnecting') {
+		$log->info("ynison reconnecting in " . ($msg->{data}->{backoff_s} || '?') . "s");
+	} elsif ($op eq 'ynison_error') {
+		$log->warn("ynison error: " . ($msg->{data}->{detail} || '?'));
 	}
+}
+
+# _apply_ynison_state mirrors the server state onto the local player.
+# Rules (P0-B1):
+#  - act only when the server made OUR device the active one;
+#  - a new playable -> prepare + play (lossless, yc:// opaque);
+#  - pause flag change -> local pause/resume;
+#  - local confirmations (PLAYING/PAUSED/ENDED) are reported back, but
+#    never as a reaction to a server frame (no ping-pong loops).
+sub _apply_ynison_state {
+	my ($d) = @_;
+
+	$ynisonActive   = $d->{is_active} ? 1 : 0;
+	$ynisonPaused   = $d->{paused} ? 1 : 0;
+	$ynisonDurMs    = $d->{duration_ms} || 0;
+	my $pl = $d->{playable} || {};
+	my $playableId = $pl->{playable_id} || '';
+
+	my $client = $watchClientId
+		? Slim::Player::Client::getClient($watchClientId)
+		: _bound_client();
+
+	return unless $client;
+	return unless $ynisonActive;   # another device is playing: never touch LMS
+
+	if ($playableId && $playableId ne $ynisonPlayable) {
+		# The server points at a different track (or a first one).
+		$ynisonPlayable = $playableId;
+		return if $state eq 'PREPARING' || $state eq 'DISPATCHED';
+		_play_ynison_track($client, $pl, $ynisonDurMs);
+		return;
+	}
+
+	return unless $ynisonItem;     # nothing of ours is loaded yet
+
+	# Pause/resume mirror (only for the item we're driving).
+	if ($ynisonPaused && ($state eq 'PLAYING' || $state eq 'STREAMING')) {
+		$log->info("ynison: remote pause -> local pause");
+		$client->execute(['pause', '1']);
+	} elsif (!$ynisonPaused && ($state eq 'PAUSED')) {
+		$log->info("ynison: remote resume -> local resume");
+		$client->execute(['pause', '0']);
+	}
+}
+
+# _play_ynison_track resolves a real track through the helper (file-info ->
+# CDN URL, lossless preferred) and dispatches it via yc://.
+sub _play_ynison_track {
+	my ($client, $pl, $durMs) = @_;
+
+	my $trackId = $pl->{playable_id} || '';
+	my $title   = $pl->{title} || $trackId;
+	return unless $trackId =~ /^\d+$/;
+
+	set_state('PREPARING');
+	$epoch++;
+	$generation++;
+	my $myEpoch = $epoch;
+	my $myGen   = $generation;
+
+	Plugins::YandexConnect::Supervisor::rpc('prepare',
+		{ track_id => $trackId, title => $title },
+		sub {
+			my ($res, $err) = @_;
+			return if $myEpoch != $epoch || $myGen != $generation;
+			if ($err) {
+				set_state('FAILED');
+				$log->error("ynison prepare failed: " . ($err->{code} || '?') . " " . ($err->{detail} || ''));
+				$ynisonReportedPaused = -1;
+				return;
+			}
+			my $opaque = _new_opaque($res);
+			$opaque{$opaque}->{duration_ms} ||= $durMs if $durMs;
+			$ownsLms = 1;
+			$ynisonItem = $res->{handle};
+
+			my $transport = $prefs->get('transport_mode') || 'custom_protocol';
+			my $playUrl = $transport eq 'direct_http'
+				? $opaque{$opaque}->{stream_url}
+				: "yc://play/$opaque";
+
+			set_state('PREPARED');
+			$log->info("ynison: playing track=$trackId title=$title codec=" . ($res->{codec} || '?') .
+				" size=" . ($res->{size} || '?') . " transport=$transport");
+
+			$watchCurrent  = $playUrl;
+			$watchClientId = $client->id;
+			$watchTries    = 0;
+			$watchLastPos  = -1;
+			$client->execute(['playlist', 'play', $playUrl]);
+			set_state('DISPATCHED');
+		});
+}
+
+sub _bound_client {
+	my $playerId = $prefs->get('player_id') || '';
+	return undef if $playerId eq '';
+	return Slim::Player::Client::getClient($playerId);
+}
+
+# _report_to_ynison pushes confirmed local playback states back to the
+# server so the official app shows correct progress/pause.
+sub _report_to_ynison {
+	my ($paused, $progressMs, $durationMs) = @_;
+	Plugins::YandexConnect::Supervisor::rpc('ynison.report',
+		{ paused => $paused ? 1 : 0,
+		  progress_ms => int($progressMs || 0),
+		  duration_ms => int($durationMs || 0) },
+		sub {});
 }
 
 # ---- P1 stubs (documented, not implemented) --------------------------------

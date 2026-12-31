@@ -1,14 +1,18 @@
-// Package main — Ynison client (Yandex Music multiroom protocol) and
-// Yandex ID OAuth device flow. The helper acts as a Ynison device so the
-// user's official Yandex Music app drives local LMS playback.
+// Package main — Ynison client (Yandex Music sync protocol) and Yandex ID
+// OAuth device flow. The helper connects to Ynison as a PLAYER device so the
+// user's official Yandex Music app can drive local LMS playback.
 //
-// P0-B1 scope: connect to Ynison, observe player state / playing queue,
-// resolve the current track to a streamable URL (lossless preferred) and
-// expose it to the plugin over the existing IPC (opaque prepare handles).
-//
-// Protocol details come from the open-source research report
-// (P0B1_YNISON_PROTOCOL.md); constants marked with the field names used by
-// ynison redirector / yandex-music-api.
+// Protocol facts (verified against yandex-music-api, see
+// research/P0B1_YNISON_PROTOCOL.md):
+//   - Redirector: WebSocket to
+//     wss://ynison.music.yandex.ru/redirector.YnisonRedirectService/GetRedirectToYnison
+//     with headers Origin + Authorization, subprotocols
+//     ['Bearer','v2',<urlencoded device-info JSON>]; the server answers with a
+//     single JSON frame {host, redirectTicket, sessionId, keepAliveParams}.
+//   - State service: wss://{host}/ynison_state.YnisonStateService/PutYnisonState
+//     with the same subprotocols plus Ynison-Redirect-Ticket and
+//     Ynison-Session-Id. Frames are JSON (camelCase keys, enum names).
+//   - Wire request captured from the reference library (betterproto to_dict).
 
 package main
 
@@ -18,276 +22,457 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
-	"os"
-	"path/filepath"
-	"strings"
+	"sync"
 	"time"
-)
 
-// ---- endpoints -------------------------------------------------------------
+	"github.com/gorilla/websocket"
+)
 
 const (
-	ynisonRedirectorHost = "ynison.music.yandex.ru"
-	// TODO(research): exact path confirmed by the protocol report.
-	ynisonRedirectorPath = "/redirector/YandexMusic"
+	ynisonBaseHost    = "ynison.music.yandex.ru"
+	ynisonRedirectURI = "wss://" + ynisonBaseHost + "/redirector.YnisonRedirectService/GetRedirectToYnison"
+	ynisonStatePath   = "/ynison_state.YnisonStateService/PutYnisonState"
+	ynisonOrigin      = "https://music.yandex.ru"
 
-	apiMusicHost   = "api.music.yandex.net"
+	ynisonAppName = "yandex-connect" // our app name in the device list
+	ynisonType    = "1"              // DeviceType.WEB
+
+	// Public OAuth credentials of the official Yandex.Music Android app
+	// (published in the open-source yandex-music-api; not secret).
+	oauthClientID     = "23cabbbdc6cd418abb4b39c32c41195d"
+	oauthClientSecret = "53bc75238f0c4d08a118e51fe9203300"
+
 	oauthDeviceURL = "https://oauth.yandex.ru/device/code"
 	oauthTokenURL  = "https://oauth.yandex.ru/token"
-
-	// Public Yandex.Music client id (non-secret, widely published).
-	oauthClientID = "23cabbbdc6cd418abb4b39c32c41195d"
-	// TODO(research): exact scope value (e.g. "yandex-music:all") confirmed.
-	oauthScope = ""
 )
 
-// ---- ynison wire types (JSON, field names per research report) -------------
+// ---- redirect ----------------------------------------------------------------
 
-// ynisonRedirect is the GetRedirectToYnison response.
 type ynisonRedirect struct {
-	Host   string `json:"host"`
-	Port   int    `json:"port"`
-	Ticket string `json:"ticket"`
-	// TODO(research): confirm fields (OK flag, maybe proto base64).
-	OK bool `json:"ok"`
+	Host           string          `json:"host"`
+	RedirectTicket string          `json:"redirectTicket"`
+	SessionID      int64           `json:"sessionId"`
+	KeepAlive      *ynisonKeepAlive `json:"keepAliveParams"`
 }
 
-// ynisonSessionPayload is sent once after connecting (upsert session).
-type ynisonSessionPayload struct {
-	DeviceID string `json:"device_id"`
-	// TODO(research): exact schema (user_id, session fields, proto encoding).
+type ynisonKeepAlive struct {
+	TimeSeconds    int `json:"keepAliveTimeSeconds"`
+	TimeoutSeconds int `json:"keepAliveTimeoutSeconds"`
 }
 
-// ynisonEvent is a decoded frame from the server. The wire format may be
-// JSON or protobuf — the report decides; this struct is the neutral model.
-type ynisonEvent struct {
-	// TODO(research): real schema once the report lands.
-	PlayerState *ynisonPlayerState `json:"player_state"`
+// ---- ynison wire models (server frames, camelCase) ---------------------------
+
+type ynisonStateFrame struct {
+	PlayerState           *ynisonPlayerState `json:"playerState"`
+	Devices               []ynisonDevice     `json:"devices"`
+	ActiveDeviceID        *string            `json:"activeDeviceIdOptional"`
+	TimestampMS           int64              `json:"timestampMs"`
+	Rid                   string             `json:"rid"`
+	Error                 *ynisonServerError `json:"error"`
+}
+
+type ynisonServerError struct {
+	Message     string `json:"message"`
+	GRPCCode    int    `json:"grpcCode"`
+	HTTPCode    int    `json:"httpCode"`
+	ErrorCode   string `json:"errorCode"`
+	BackoffMS   int    `json:"backoffMs"`
+	GoAwaySec   int    `json:"goAwaySeconds"`
 }
 
 type ynisonPlayerState struct {
-	// TODO(research): real schema once the report lands.
+	PlayerQueue *ynisonPlayerQueue `json:"playerQueue"`
+	Status      *ynisonStatus      `json:"status"`
+	Device      *ynisonDevice      `json:"device"`
 }
 
-// ---- client -----------------------------------------------------------------
+type ynisonPlayerQueue struct {
+	EntityID            string         `json:"entityId"`
+	EntityType          string         `json:"entityType"`
+	CurrentPlayableIdx  int            `json:"currentPlayableIndex"`
+	PlayableList        []ynisonPlayable `json:"playableList"`
+	Options             *ynisonOptions `json:"options"`
+	Version             *ynisonVersion `json:"version"`
+	FromOptional        string         `json:"fromOptional"`
+}
+
+type ynisonPlayable struct {
+	PlayableID        string            `json:"playableId"`
+	AlbumID           *string           `json:"albumIdOptional"`
+	PlayableType      string            `json:"playableType"`
+	From              string            `json:"from"`
+	Title             string            `json:"title"`
+	CoverURL          *string           `json:"coverUrlOptional"`
+	NavigationID      *string           `json:"navigationIdOptional"`
+	PlaybackActionID  *string           `json:"playbackActionIdOptional"`
+}
+
+type ynisonOptions struct {
+	RepeatMode string `json:"repeatMode"`
+}
+
+type ynisonStatus struct {
+	ProgressMS    int64          `json:"progressMs"`
+	DurationMS    int64          `json:"durationMs"`
+	Paused        bool           `json:"paused"`
+	PlaybackSpeed float64        `json:"playbackSpeed"`
+	Version       *ynisonVersion `json:"version"`
+}
+
+type ynisonVersion struct {
+	DeviceID    string `json:"deviceId"`
+	Version     int64  `json:"version"`
+	TimestampMS int64  `json:"timestampMs"`
+}
+
+type ynisonDevice struct {
+	Info               *ynisonDeviceInfo     `json:"info"`
+	Capabilities       *ynisonDeviceCaps     `json:"capabilities"`
+	VolumeInfo         *ynisonDeviceVolume   `json:"volumeInfo"`
+	IsCurrentlyActive  bool                  `json:"isCurrentlyActive"`
+}
+
+type ynisonDeviceInfo struct {
+	DeviceID   string `json:"deviceId"`
+	Title      string `json:"title"`
+	Type       string `json:"type"`
+	AppName    string `json:"appName"`
+	AppVersion string `json:"appVersion"`
+}
+
+type ynisonDeviceCaps struct {
+	CanBePlayer            bool `json:"canBePlayer"`
+	CanBeRemoteController  bool `json:"canBeRemoteController"`
+	VolumeGranularity      int  `json:"volumeGranularity"`
+}
+
+type ynisonDeviceVolume struct {
+	Volume  float64        `json:"volume"`
+	Version *ynisonVersion `json:"version"`
+}
+
+// ---- outbound request builders (mirror of the reference library JSON) ---------
+
+type ynisonRequest map[string]any
+
+func ynisonFullStateRequest(deviceID, title string) ynisonRequest {
+	return ynisonRequest{
+		"updateFullState": map[string]any{
+			"playerState": map[string]any{
+				"status": map[string]any{
+					"paused":        true,
+					"playbackSpeed": 1,
+					"version":       map[string]any{"deviceId": deviceID},
+				},
+				"playerQueue": map[string]any{
+					"entityType":          "VARIOUS",
+					"currentPlayableIndex": -1,
+					"options":             map[string]any{"repeatMode": "NONE"},
+					"version":             map[string]any{"deviceId": deviceID},
+					"fromOptional":        "",
+				},
+			},
+			"device": map[string]any{
+				"info": map[string]any{
+					"deviceId":   deviceID,
+					"title":      title,
+					"type":       ynisonType,
+					"appName":    ynisonAppName,
+					"appVersion": Version,
+				},
+				"capabilities": map[string]any{
+					"canBePlayer":           true,
+					"canBeRemoteController": true,
+				},
+				"volumeInfo": map[string]any{},
+			},
+			"isCurrentlyActive": false,
+		},
+		"rid": newRequestID(),
+	}
+}
+
+func ynisonStatusRequest(deviceID string, status *ynisonStatus) ynisonRequest {
+	return ynisonRequest{
+		"updatePlayingStatus": map[string]any{
+			"playingStatus": map[string]any{
+				"progressMs":    status.ProgressMS,
+				"durationMs":    status.DurationMS,
+				"paused":        status.Paused,
+				"playbackSpeed": 1,
+				"version": map[string]any{
+					"deviceId":    deviceID,
+					"version":     newVersionNumber(),
+					"timestampMs": nowMS(),
+				},
+			},
+		},
+		"rid": newRequestID(),
+	}
+}
+
+func ynisonChangeTrackRequest(deviceID string, state *ynisonPlayerState, delta int) (ynisonRequest, bool) {
+	q := state.PlayerQueue
+	if q == nil {
+		return nil, false
+	}
+	newIdx := q.CurrentPlayableIdx + delta
+	if newIdx < 0 || newIdx >= len(q.PlayableList) {
+		return nil, false
+	}
+	return ynisonRequest{
+		"updatePlayerState": map[string]any{
+			"playerState": map[string]any{
+				"playerQueue": map[string]any{
+					"entityType":           q.EntityType,
+					"currentPlayableIndex": newIdx,
+					"playableList":         []map[string]any{},
+					"options":              map[string]any{"repeatMode": "NONE"},
+					"version": map[string]any{
+						"deviceId":    deviceID,
+						"version":     newVersionNumber(),
+						"timestampMs": nowMS(),
+					},
+					"fromOptional": q.FromOptional,
+				},
+				"status": map[string]any{
+					"progressMs":    0,
+					"durationMs":    0,
+					"paused":        false,
+					"playbackSpeed": 1,
+					"version": map[string]any{
+						"deviceId":    deviceID,
+						"version":     newVersionNumber(),
+						"timestampMs": nowMS(),
+					},
+				},
+			},
+		},
+		"rid": newRequestID(),
+	}, true
+}
+
+// ---- client -------------------------------------------------------------------
 
 type ynisonClient struct {
 	http     *http.Client
 	deviceID string
-	token    string // OAuth access token (owner-provided via plugin settings)
-	host     string // ws host from redirector
-	port     int
-	ticket   string
+	title    string
+	token    string
+
+	mu         sync.Mutex
+	ws         *websocket.Conn
+	running    bool
+	stopCh     chan struct{}
+	state      *ynisonStateFrame
+	onState    func(*ynisonStateFrame) // set by the helper
+	onError    func(string)
 }
 
-func newYnisonClient(deviceID, token string) *ynisonClient {
+func newYnisonClient(deviceID, title, token string) *ynisonClient {
 	return &ynisonClient{
 		http: &http.Client{
-			Timeout: 15 * time.Second,
+			Timeout: 30 * time.Second,
 			Transport: &http.Transport{
 				TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12},
 			},
 		},
 		deviceID: deviceID,
+		title:    title,
 		token:    token,
+		stopCh:   make(chan struct{}),
 	}
 }
 
-// redirect asks the redirector for the Ynison backend address/ticket.
-func (c *ynisonClient) redirect() error {
-	u := "https://" + ynisonRedirectorHost + ynisonRedirectorPath +
-		"?device_id=" + url.QueryEscape(c.deviceID)
-	req, err := http.NewRequest(http.MethodGet, u, nil)
+func (c *ynisonClient) deviceInfoJSON(redirect *ynisonRedirect) string {
+	inner := map[string]any{
+		"app_name": c.title,
+		"type":     ynisonType,
+	}
+	innerB, _ := json.Marshal(inner)
+	out := map[string]any{
+		"Ynison-Device-Id":   c.deviceID,
+		"Ynison-Device-Info": string(innerB),
+	}
+	if redirect != nil {
+		out["Ynison-Redirect-Ticket"] = redirect.RedirectTicket
+		out["Ynison-Session-Id"] = fmt.Sprintf("%d", redirect.SessionID)
+	}
+	b, _ := json.Marshal(out)
+	return string(b)
+}
+
+func (c *ynisonClient) headers() http.Header {
+	return http.Header{
+		"Origin":        []string{ynisonOrigin},
+		"Authorization": []string{"OAuth " + c.token},
+	}
+}
+
+func (c *ynisonClient) subprotocols(redirect *ynisonRedirect) []string {
+	return []string{"Bearer", "v2", url.QueryEscape(c.deviceInfoJSON(redirect))}
+}
+
+func (c *ynisonClient) dial(uri string, redirect *ynisonRedirect) (*websocket.Conn, error) {
+	d := websocket.Dialer{
+		Subprotocols:    c.subprotocols(redirect),
+		HandshakeTimeout: 10 * time.Second,
+		TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12},
+	}
+	conn, _, err := d.Dial(uri, c.headers())
+	if err != nil {
+		return nil, err
+	}
+	conn.SetReadLimit(16 << 20) // long queues exceed default limits
+	return conn, nil
+}
+
+// redirect asks the redirector for the state backend.
+func (c *ynisonClient) redirect() (*ynisonRedirect, error) {
+	conn, err := c.dial(ynisonRedirectURI, nil)
+	if err != nil {
+		return nil, fmt.Errorf("ynison redirect dial: %w", err)
+	}
+	defer conn.Close()
+	_ = conn.SetReadDeadline(time.Now().Add(10 * time.Second))
+	_, frame, err := conn.ReadMessage()
+	if err != nil {
+		return nil, fmt.Errorf("ynison redirect read: %w", err)
+	}
+	var r ynisonRedirect
+	if err := json.Unmarshal(frame, &r); err != nil {
+		return nil, fmt.Errorf("ynison redirect decode: %w", err)
+	}
+	if r.Host == "" || r.RedirectTicket == "" {
+		return nil, fmt.Errorf("ynison redirect: incomplete response")
+	}
+	return &r, nil
+}
+
+// run connects to the state service and pumps frames until stop.
+func (c *ynisonClient) run() error {
+	redir, err := c.redirect()
 	if err != nil {
 		return err
 	}
-	req.Header.Set("Authorization", "OAuth "+c.token)
-	// TODO(research): required X-Yandex-Music-Client and other headers.
-
-	resp, err := c.http.Do(req)
+	uri := "wss://" + redir.Host + ynisonStatePath
+	conn, err := c.dial(uri, redir)
 	if err != nil {
-		return fmt.Errorf("ynison redirector: %w", err)
+		return fmt.Errorf("ynison state dial: %w", err)
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("ynison redirector: HTTP %d", resp.StatusCode)
+	c.mu.Lock()
+	c.ws = conn
+	c.mu.Unlock()
+	defer func() {
+		c.mu.Lock()
+		if c.ws == conn {
+			c.ws = nil
+		}
+		c.mu.Unlock()
+		conn.Close()
+	}()
+
+	// register as a player device
+	req := ynisonFullStateRequest(c.deviceID, c.title)
+	b, _ := json.Marshal(req)
+	if err := conn.WriteMessage(websocket.TextMessage, b); err != nil {
+		return err
 	}
-	var r ynisonRedirect
-	if err := json.NewDecoder(resp.Body).Decode(&r); err != nil {
-		return fmt.Errorf("ynison redirector: decode: %w", err)
+
+	if redir.KeepAlive != nil && redir.KeepAlive.TimeSeconds > 0 {
+		go c.keepAlive(conn, time.Duration(redir.KeepAlive.TimeSeconds)*time.Second)
 	}
-	c.host, c.port, c.ticket = r.Host, r.Port, r.Ticket
-	return nil
+
+	for {
+		select {
+		case <-c.stopCh:
+			return nil
+		default:
+		}
+		_ = conn.SetReadDeadline(time.Now().Add(2 * time.Minute))
+		_, frame, err := conn.ReadMessage()
+		if err != nil {
+			return err
+		}
+		var st ynisonStateFrame
+		if err := json.Unmarshal(frame, &st); err != nil {
+			c.emitError("bad frame: " + err.Error())
+			continue
+		}
+		if st.Error != nil {
+			c.emitError(fmt.Sprintf("server error %s (grpc %d, http %d)",
+				st.Error.Message, st.Error.GRPCCode, st.Error.HTTPCode))
+			continue
+		}
+		c.mu.Lock()
+		c.state = &st
+		c.mu.Unlock()
+		if c.onState != nil {
+			c.onState(&st)
+		}
+	}
 }
 
-// wsURL builds the WebSocket URL; details confirmed by the report.
-func (c *ynisonClient) wsURL() string {
-	scheme := "wss"
-	// TODO(research): query param names (ticket=, device_id=) — confirm.
-	q := url.Values{}
-	q.Set("device_id", c.deviceID)
-	q.Set("ticket", c.ticket)
-	return fmt.Sprintf("%s://%s:%d/?%s", scheme, c.host, c.port, q.Encode())
+func (c *ynisonClient) keepAlive(conn *websocket.Conn, interval time.Duration) {
+	t := time.NewTicker(interval)
+	defer t.Stop()
+	for {
+		select {
+		case <-c.stopCh:
+			return
+		case <-t.C:
+			conn.WriteControl(websocket.PingMessage, nil, time.Now().Add(10*time.Second))
+		}
+	}
 }
 
-// ---- OAuth device flow -------------------------------------------------------
-
-type oauthDeviceCodeResponse struct {
-	DeviceCode      string `json:"device_code"`
-	UserCode        string `json:"user_code"`
-	VerificationURL string `json:"verification_url"`
-	Interval        int    `json:"interval"`
-	ExpiresIn       int    `json:"expires_in"`
+func (c *ynisonClient) emitError(msg string) {
+	if c.onError != nil {
+		c.onError(msg)
+	}
 }
 
-// oauthDeviceFlow is the pending device-code flow state (kept in memory;
-// the device_code is not persisted — a restart starts a fresh flow).
-type oauthDeviceFlow struct {
-	DeviceCode      string
-	UserCode        string
-	VerificationURL string
-	Interval        int
-	StartedAt       time.Time
+// send marshals a request; safe to call from the IPC goroutine.
+func (c *ynisonClient) send(req ynisonRequest) error {
+	c.mu.Lock()
+	conn := c.ws
+	c.mu.Unlock()
+	if conn == nil {
+		return fmt.Errorf("ynison: not connected")
+	}
+	b, _ := json.Marshal(req)
+	return conn.WriteMessage(websocket.TextMessage, b)
 }
 
-type oauthTokenResponse struct {
-	AccessToken  string `json:"access_token"`
-	RefreshToken string `json:"refresh_token"`
-	TokenType    string `json:"token_type"`
-	ExpiresIn    int    `json:"expires_in"`
-	Error        string `json:"error"`
+func (c *ynisonClient) stop() {
+	close(c.stopCh)
+	c.mu.Lock()
+	if c.ws != nil {
+		c.ws.Close()
+	}
+	c.mu.Unlock()
 }
 
-// ---- OAuth device flow -------------------------------------------------------
-
-// cmdAuthBegin starts the device flow and returns the user code + URL for
-// the plugin settings page. The token itself is never printed/logged.
-func (h *helper) cmdAuthBegin(req *request) {
-	resp, err := h.authBegin()
-	if err != nil {
-		h.sendResponse(req, false, nil, &ipcError{Code: "AUTH_BEGIN_FAILED", Detail: err.Error()})
-		return
-	}
-	h.oauth = &oauthDeviceFlow{
-		DeviceCode:      resp.DeviceCode,
-		UserCode:        resp.UserCode,
-		VerificationURL: resp.VerificationURL,
-		Interval:        resp.Interval,
-		StartedAt:       time.Now(),
-	}
-	h.sendResponse(req, true, map[string]any{
-		"state":            "pending",
-		"user_code":        resp.UserCode,
-		"verification_url": resp.VerificationURL,
-		"interval":         resp.Interval,
-	}, nil)
+func (c *ynisonClient) currentState() *ynisonStateFrame {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.state
 }
 
-// cmdAuthPoll exchanges the device_code; on success persists tokens and
-// arms the Ynison client.
-func (h *helper) cmdAuthPoll(req *request) {
-	if h.oauth == nil {
-		h.sendResponse(req, false, nil, &ipcError{Code: "AUTH_NOT_PENDING", Detail: "no device flow in progress"})
-		return
-	}
-	tok, err := h.authPoll(h.oauth.DeviceCode)
-	if err != nil {
-		// oauth: authorization_pending / slow_down / access_denied
-		h.sendResponse(req, false, nil, &ipcError{Code: "AUTH_POLL", Detail: err.Error()})
-		return
-	}
-	h.persistTokens(tok)
-	h.oauth = nil
-	h.mu.Lock()
-	deviceID := h.deviceID
-	h.mu.Unlock()
-	h.ynison = newYnisonClient(deviceID, tok.AccessToken)
-	h.sendEvent("auth_changed", map[string]any{"state": "authorized"})
-	h.sendResponse(req, true, map[string]any{"state": "authorized"}, nil)
+// ---- small helpers ------------------------------------------------------------
+
+func newRequestID() string {
+	return fmt.Sprintf("%04x%04x-%04x-%04x-%04x-%04x%04x%04x",
+		nowNS()&0xffff, nowNS()>>16&0xffff, nowNS()>>32&0xffff, nowNS()>>48&0xffff,
+		nowNS()>>16&0xffff, nowNS()&0xffff, nowNS()>>32&0xffff, nowNS()>>48&0xffff)
 }
 
-func (h *helper) authBegin() (*oauthDeviceCodeResponse, error) {
-	form := url.Values{}
-	form.Set("client_id", oauthClientID)
-	if oauthScope != "" {
-		form.Set("scope", oauthScope)
-	}
-	reqh, err := http.NewRequest(http.MethodPost, oauthDeviceURL,
-		strings.NewReader(form.Encode()))
-	if err != nil {
-		return nil, err
-	}
-	reqh.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	resp, err := h.http.Do(reqh)
-	if err != nil {
-		return nil, fmt.Errorf("oauth device code: %w", err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("oauth device code: HTTP %d", resp.StatusCode)
-	}
-	var r oauthDeviceCodeResponse
-	if err := json.NewDecoder(resp.Body).Decode(&r); err != nil {
-		return nil, err
-	}
-	return &r, nil
+var rndCounter uint64
+
+func newVersionNumber() int64 {
+	rndCounter++
+	return int64(time.Now().UnixNano()<<1) + int64(rndCounter&0xffff)
 }
 
-// authPoll exchanges device_code for tokens (or a pending/denied error).
-func (h *helper) authPoll(deviceCode string) (*oauthTokenResponse, error) {
-	form := url.Values{}
-	form.Set("grant_type", "device_code")
-	form.Set("code", deviceCode)
-	form.Set("client_id", oauthClientID)
-	reqh, err := http.NewRequest(http.MethodPost, oauthTokenURL,
-		strings.NewReader(form.Encode()))
-	if err != nil {
-		return nil, err
-	}
-	reqh.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	resp, err := h.http.Do(reqh)
-	if err != nil {
-		return nil, fmt.Errorf("oauth token poll: %w", err)
-	}
-	defer resp.Body.Close()
-	var r oauthTokenResponse
-	if err := json.NewDecoder(resp.Body).Decode(&r); err != nil {
-		return nil, err
-	}
-	if r.Error != "" {
-		return nil, fmt.Errorf("oauth: %s", r.Error)
-	}
-	return &r, nil
-}
-
-// persistTokens stores tokens in the private state dir (0700), the same
-// pattern other LMS plugins use (plaintext tokens in plugin-owned storage).
-func (h *helper) persistTokens(tok *oauthTokenResponse) {
-	p := filepath.Join(h.stateDir, "auth.json")
-	if tok == nil {
-		os.Remove(p)
-		return
-	}
-	b, _ := json.Marshal(map[string]any{
-		"access_token":  tok.AccessToken,
-		"refresh_token": tok.RefreshToken,
-		"expires_at":    time.Now().Add(time.Duration(tok.ExpiresIn) * time.Second).Unix(),
-	})
-	os.WriteFile(p, b, 0600)
-}
-
-func (h *helper) loadTokens() *oauthTokenResponse {
-	b, err := os.ReadFile(filepath.Join(h.stateDir, "auth.json"))
-	if err != nil {
-		return nil
-	}
-	var s struct {
-		AccessToken  string `json:"access_token"`
-		RefreshToken string `json:"refresh_token"`
-		ExpiresAt    int64  `json:"expires_at"`
-	}
-	if json.Unmarshal(b, &s) != nil || s.AccessToken == "" {
-		return nil
-	}
-	return &oauthTokenResponse{AccessToken: s.AccessToken, RefreshToken: s.RefreshToken}
-}
+func nowMS() int64 { return time.Now().UnixMilli() }
+func nowNS() uint64 { return uint64(time.Now().UnixNano()) }

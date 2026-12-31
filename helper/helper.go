@@ -16,6 +16,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"time"
 )
 
 type helper struct {
@@ -33,8 +34,9 @@ type helper struct {
 	fixtureErr   string // "" | FIXTURE_* code
 	fixtureError string // human detail for fixtureErr
 
-	http   *http.Client     // shared for Yandex API / OAuth / redirector
-	ynison *ynisonClient    // nil until ynison mode is configured
+	live  *liveServer // live-mode audio proxy (Yandex CDN streams)
+	http  *http.Client
+	ynison *ynisonClient    // nil until authorized
 	oauth  *oauthDeviceFlow // pending device-code flow
 
 	connMode string // "fixture" | "" (not connected)
@@ -44,6 +46,7 @@ func newHelper(stateDir, manifest string, throttle bool) *helper {
 	h := &helper{stateDir: stateDir}
 	os.MkdirAll(stateDir, 0700)
 	h.http = &http.Client{Timeout: 15e9}
+	h.live = newLiveServer(h)
 	if manifest != "" {
 		fs, ferr := loadFixture(manifest)
 		if ferr != nil {
@@ -92,6 +95,12 @@ func (h *helper) shutdown() {
 	if h.fixture != nil {
 		h.fixture.stop()
 	}
+	if h.live != nil {
+		h.live.stop()
+	}
+	if h.ynison != nil {
+		h.ynison.stop()
+	}
 }
 
 // fixtureModeError returns the classified error for provider commands
@@ -113,6 +122,14 @@ func (h *helper) dispatch(req *request) {
 		h.cmdAuth(req)
 	case "connect":
 		h.cmdConnect(req)
+	case "ynison.connect":
+		h.cmdConnect(req)
+	case "ynison.disconnect":
+		h.cmdDisconnect(req)
+	case "ynison.report":
+		h.cmdYnisonReport(req)
+	case "ynison.command":
+		h.cmdYnisonCommand(req)
 	case "resync":
 		h.cmdResync(req)
 	case "prepare":
@@ -218,17 +235,178 @@ func (h *helper) cmdConnect(req *request) {
 	}
 	if h.fixture != nil {
 		h.connMode = "fixture"
-	} else {
-		h.connMode = ""
-	}
-	mode := h.connMode
-	h.mu.Unlock()
-	if mode == "" {
-		h.sendResponse(req, false, nil, &ipcError{Code: "NETWORK_TIMEOUT", Detail: "ynison connect not implemented (P1)"})
+		h.mu.Unlock()
+		h.sendResponse(req, true, map[string]any{"connected": true, "mode": "fixture"}, nil)
+		h.emitSnapshot()
 		return
 	}
-	h.sendResponse(req, true, map[string]any{"connected": true, "mode": mode}, nil)
-	h.emitSnapshot()
+	yn := h.ynison
+	if yn == nil {
+		if tok := h.loadTokens(); tok != nil {
+			h.armYnison(tok)
+			yn = h.ynison
+		}
+	}
+	h.mu.Unlock()
+	if yn == nil {
+		h.sendResponse(req, false, nil, &ipcError{Code: "AUTH_REQUIRED", Detail: "sign in first"})
+		return
+	}
+	// Start (or restart) the state connection in the background.
+	go h.ynisonLoop(yn)
+	h.sendResponse(req, true, map[string]any{"connected": true, "mode": "ynison"}, nil)
+}
+
+// ynisonLoop keeps the Ynison state connection alive with backoff.
+func (h *helper) ynisonLoop(yn *ynisonClient) {
+	backoff := time.Second
+	for {
+		err := yn.run()
+		if err == nil {
+			return // clean stop
+		}
+		h.sendEvent("ynison_connection_lost", map[string]any{"detail": err.Error()})
+		select {
+		case <-yn.stopCh:
+			return
+		case <-time.After(backoff):
+		}
+		if backoff < 30*time.Second {
+			backoff *= 2
+		}
+		h.sendEvent("ynison_reconnecting", map[string]any{"backoff_s": int(backoff.Seconds())})
+	}
+}
+
+func (h *helper) cmdDisconnect(req *request) {
+	h.mu.Lock()
+	yn := h.ynison
+	h.connMode = ""
+	h.mu.Unlock()
+	if yn != nil {
+		yn.stop()
+	}
+	h.sendResponse(req, true, map[string]any{"connected": false}, nil)
+}
+
+// cmdYnisonReport pushes our local playback status to Ynison (player role).
+func (h *helper) cmdYnisonReport(req *request) {
+	var d struct {
+		Paused     bool  `json:"paused"`
+		ProgressMS int64 `json:"progress_ms"`
+		DurationMS int64 `json:"duration_ms"`
+	}
+	json.Unmarshal(req.Data, &d)
+	h.mu.Lock()
+	yn := h.ynison
+	deviceID := h.deviceID
+	h.mu.Unlock()
+	if yn == nil {
+		h.sendResponse(req, false, nil, &ipcError{Code: "AUTH_REQUIRED"})
+		return
+	}
+	st := &ynisonStatus{ProgressMS: d.ProgressMS, DurationMS: d.DurationMS, Paused: d.Paused, PlaybackSpeed: 1}
+	if err := yn.send(ynisonStatusRequest(deviceID, st)); err != nil {
+		h.sendResponse(req, false, nil, &ipcError{Code: "YNS_DISCONNECTED", Detail: err.Error()})
+		return
+	}
+	h.sendResponse(req, true, map[string]any{"ok": true}, nil)
+}
+
+// cmdYnisonCommand: next/prev/pause/resume against the active device.
+func (h *helper) cmdYnisonCommand(req *request) {
+	var d struct {
+		Action string `json:"action"`
+	}
+	json.Unmarshal(req.Data, &d)
+	h.mu.Lock()
+	yn := h.ynison
+	deviceID := h.deviceID
+	h.mu.Unlock()
+	if yn == nil {
+		h.sendResponse(req, false, nil, &ipcError{Code: "AUTH_REQUIRED"})
+		return
+	}
+	state := yn.currentState()
+	if state == nil || state.PlayerState == nil {
+		h.sendResponse(req, false, nil, &ipcError{Code: "YNS_NO_STATE", Detail: "no server state yet"})
+		return
+	}
+	var err error
+	switch d.Action {
+	case "pause", "resume":
+		st := state.PlayerState.Status
+		paused := d.Action == "pause"
+		if st == nil {
+			h.sendResponse(req, false, nil, &ipcError{Code: "YNS_NO_STATE"})
+			return
+		}
+		err = yn.send(ynisonStatusRequest(deviceID, &ynisonStatus{
+			ProgressMS: st.ProgressMS, DurationMS: st.DurationMS,
+			Paused: paused, PlaybackSpeed: 1,
+		}))
+	case "next":
+		req2, ok := ynisonChangeTrackRequest(deviceID, state.PlayerState, 1)
+		if !ok {
+			h.sendResponse(req, false, nil, &ipcError{Code: "YNS_QUEUE_BOUNDARY"})
+			return
+		}
+		err = yn.send(req2)
+	case "prev":
+		req2, ok := ynisonChangeTrackRequest(deviceID, state.PlayerState, -1)
+		if !ok {
+			h.sendResponse(req, false, nil, &ipcError{Code: "YNS_QUEUE_BOUNDARY"})
+			return
+		}
+		err = yn.send(req2)
+	default:
+		h.sendResponse(req, false, nil, &ipcError{Code: "BAD_REQUEST", Detail: "unknown action " + d.Action})
+		return
+	}
+	if err != nil {
+		h.sendResponse(req, false, nil, &ipcError{Code: "YNS_DISCONNECTED", Detail: err.Error()})
+		return
+	}
+	h.sendResponse(req, true, map[string]any{"ok": true}, nil)
+}
+
+// onYnisonState forwards a compact, plugin-friendly view of the state.
+func (h *helper) onYnisonState(st *ynisonStateFrame) {
+	if st.PlayerState == nil || st.PlayerState.PlayerQueue == nil {
+		return
+	}
+	q := st.PlayerState.PlayerQueue
+	data := map[string]any{
+		"paused":    false,
+		"has_state": true,
+		"rid":       st.Rid,
+	}
+	var activeID string
+	if st.ActiveDeviceID != nil {
+		activeID = *st.ActiveDeviceID
+	}
+	data["active_device_id"] = activeID
+	data["is_active"] = activeID == h.deviceID
+	if st.PlayerState.Status != nil {
+		s := st.PlayerState.Status
+		data["paused"] = s.Paused
+		data["progress_ms"] = s.ProgressMS
+		data["duration_ms"] = s.DurationMS
+		data["playback_speed"] = s.PlaybackSpeed
+	}
+	if q.CurrentPlayableIdx >= 0 && q.CurrentPlayableIdx < len(q.PlayableList) {
+		p := q.PlayableList[q.CurrentPlayableIdx]
+		data["playable"] = map[string]any{
+			"playable_id":   p.PlayableID,
+			"title":         p.Title,
+			"album_id":      p.AlbumID,
+			"playable_type": p.PlayableType,
+			"from":          p.From,
+			"cover_url":     p.CoverURL,
+		}
+	}
+	data["queue_len"] = len(q.PlayableList)
+	h.sendEvent("ynison_state", data)
 }
 
 func (h *helper) cmdResync(req *request) {
@@ -261,6 +439,8 @@ func (h *helper) emitSnapshot() {
 func (h *helper) cmdPrepare(req *request) {
 	var d struct {
 		Item       string `json:"item"`
+		TrackID    string `json:"track_id"`
+		Title      string `json:"title"`
 		Quality    string `json:"quality"`
 		PositionMS int64  `json:"position_ms"`
 	}
@@ -268,6 +448,41 @@ func (h *helper) cmdPrepare(req *request) {
 		h.sendResponse(req, false, nil, &ipcError{Code: "BAD_REQUEST"})
 		return
 	}
+
+	// Live path: resolve a real Yandex.Music track.
+	if d.TrackID != "" {
+		h.mu.Lock()
+		fixtureMode := h.fixture != nil
+		h.mu.Unlock()
+		if fixtureMode {
+			h.sendResponse(req, false, nil, &ipcError{Code: "PROVIDER_LIVE_IN_FIXTURE_MODE",
+				Detail: "fixture mode does not resolve real tracks"})
+			return
+		}
+		if h.ynison == nil {
+			if tok := h.loadTokens(); tok != nil {
+				h.armYnison(tok)
+			}
+		}
+		if h.ynison == nil {
+			h.sendResponse(req, false, nil, &ipcError{Code: "AUTH_REQUIRED", Detail: "no Yandex token"})
+			return
+		}
+		pl, handle, err := h.live.prepare(d.TrackID, d.Title)
+		if err != nil {
+			h.sendResponse(req, false, nil, &ipcError{Code: "TRACK_RESOLVE_FAILED", Detail: err.Error()})
+			return
+		}
+		h.sendResponse(req, true, map[string]any{
+			"handle": handle, "codec": pl.codec, "title": pl.title,
+			"size": pl.size, "seekable": true, "track_id": d.TrackID,
+			// rate_hz/bits/channels are not advertised by file-info: UNKNOWN
+			"rate_hz": 0, "bits": 0, "channels": 0, "duration_ms": 0,
+		}, nil)
+		return
+	}
+
+	// Fixture path (unchanged).
 	h.mu.Lock()
 	if h.fixtureErr != "" {
 		err := h.fixtureModeError()
@@ -277,7 +492,7 @@ func (h *helper) cmdPrepare(req *request) {
 	}
 	if h.fixture == nil {
 		h.mu.Unlock()
-		h.sendResponse(req, false, nil, &ipcError{Code: "PROVIDER_NOT_IMPLEMENTED", Detail: "live provider lands in P1; no fixture manifest supplied"})
+		h.sendResponse(req, false, nil, &ipcError{Code: "PROVIDER_NOT_IMPLEMENTED", Detail: "no fixture manifest and no track_id supplied"})
 		return
 	}
 	tr, found := h.fixture.find(d.Item)
@@ -312,6 +527,9 @@ func (h *helper) cmdCancel(req *request) {
 	if h.fixture != nil {
 		h.fixture.cancel(d.Handle)
 	}
+	if h.live != nil {
+		h.live.release(d.Handle)
+	}
 	h.mu.Unlock()
 	h.sendResponse(req, true, map[string]any{"ok": true}, nil)
 }
@@ -324,6 +542,9 @@ func (h *helper) cmdRelease(req *request) {
 	h.mu.Lock()
 	if h.fixture != nil {
 		h.fixture.release(d.Handle)
+	}
+	if h.live != nil {
+		h.live.release(d.Handle)
 	}
 	h.mu.Unlock()
 	h.sendResponse(req, true, map[string]any{"ok": true}, nil)

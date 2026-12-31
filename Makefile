@@ -41,7 +41,7 @@ ZIP_FILES_DIAG := fixtures/manifest.json \
 
 helper:
 	docker run --rm -v "$(PWD)/helper":/src -w /src \
-		-e CGO_ENABLED=0 -e GOOS=linux -e GOARCH=amd64 \
+		-e CGO_ENABLED=0 -e GOOS=linux -e GOARCH=amd64 -e GOFLAGS=-mod=mod \
 		golang:1.22-alpine go build -trimpath \
 		-ldflags="-s -w -X main.Version=$(VERSION)" -o yandex-connect .
 	@file $(HELPER) | grep -q "statically linked" && echo "helper: statically linked OK" || echo "helper: WARNING not static"

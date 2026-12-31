@@ -1,0 +1,245 @@
+// Package main — live (Yandex.Music) audio server: resolves track ids to
+// CDN streams (lossless preferred, encraw decrypted on the fly) and serves
+// them through the same HTTP audio proxy contract as the fixture server:
+// HEAD/Range/206/416, seekable, loopback only.
+
+package main
+
+import (
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+type preparedLive struct {
+	trackID   string
+	title     string
+	codec     string
+	ctype     string
+	src       streamSource
+	size      int64
+	createdAt time.Time
+}
+
+type liveServer struct {
+	mu      sync.Mutex
+	handles map[string]*preparedLive
+	http    *http.Server
+	port    int
+	events  func(op string, data map[string]any)
+	helper  *helper
+}
+
+func newLiveServer(h *helper) *liveServer {
+	ls := &liveServer{
+		handles: map[string]*preparedLive{},
+		events:  h.sendEvent,
+		helper:  h,
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		// Loopback-only proxy; failure here is fatal for live mode but
+		// fixture mode must keep working.
+		fmt.Fprintf(os.Stderr, "live server: cannot listen: %v\n", err)
+		return ls
+	}
+	ls.port = ln.Addr().(*net.TCPAddr).Port
+	ls.http = &http.Server{Handler: http.HandlerFunc(ls.serveHTTP)}
+	go ls.http.Serve(ln)
+	return ls
+}
+
+func (ls *liveServer) stop() {
+	if ls.http != nil {
+		ls.http.Close()
+	}
+}
+
+func (ls *liveServer) addr() string {
+	return fmt.Sprintf("http://127.0.0.1:%d", ls.port)
+}
+
+// prepare resolves a track id to a streamable handle.
+func (ls *liveServer) prepare(trackID, title string) (*preparedLive, string, error) {
+	fi, err := ls.helper.fetchFileInfo(trackID, "lossless")
+	if err != nil {
+		return nil, "", err
+	}
+	entry := pickEntry(fi)
+	if entry.URL == "" {
+		return nil, "", fmt.Errorf("file-info: empty url")
+	}
+	var src streamSource
+	ctype := contentType(entry.Codec)
+	if entry.Transport == "encraw" {
+		key := hexKey(entry.Key)
+		if key == nil {
+			return nil, "", fmt.Errorf("file-info: bad encraw key")
+		}
+		src = &encrawSource{url: entry.URL, token: ls.helper.ynison.token,
+			key: key, ctype: ctype}
+	} else {
+		src = &cdnSource{url: entry.URL, token: ls.helper.ynison.token, ctype: ctype}
+	}
+	// HEAD the CDN for size + type (Authorization required).
+	size, err := ls.headSize(entry.URL)
+	if err != nil {
+		return nil, "", err
+	}
+	// store size on both source kinds
+	switch s := src.(type) {
+	case *cdnSource:
+		s.size = size
+	case *encrawSource:
+		s.size = size
+	}
+
+	ls.mu.Lock()
+	defer ls.mu.Unlock()
+	handle := fmt.Sprintf("l%d-%s", os.Getpid(), shortID(trackID))
+	pl := &preparedLive{
+		trackID: trackID, title: title, codec: entry.Codec, ctype: ctype,
+		src: src, size: size, createdAt: time.Now(),
+	}
+	ls.handles[handle] = pl
+	return pl, handle, nil
+}
+
+func (ls *liveServer) headSize(rawURL string) (int64, error) {
+	reqh, err := http.NewRequest(http.MethodHead, rawURL, nil)
+	if err != nil {
+		return 0, err
+	}
+	if ls.helper.ynison != nil {
+		reqh.Header.Set("Authorization", "OAuth "+ls.helper.ynison.token)
+	}
+	resp, err := http.DefaultClient.Do(reqh)
+	if err != nil {
+		return 0, fmt.Errorf("cdn HEAD: %w", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
+		return 0, fmt.Errorf("cdn HEAD: HTTP %d", resp.StatusCode)
+	}
+	n, _ := strconv.ParseInt(resp.Header.Get("Content-Length"), 10, 64)
+	if n <= 0 {
+		return 0, fmt.Errorf("cdn HEAD: no Content-Length")
+	}
+	return n, nil
+}
+
+func (ls *liveServer) release(handle string) {
+	ls.mu.Lock()
+	defer ls.mu.Unlock()
+	delete(ls.handles, handle)
+}
+
+func (ls *liveServer) trackFor(handle string) (*preparedLive, bool) {
+	ls.mu.Lock()
+	defer ls.mu.Unlock()
+	pl, ok := ls.handles[handle]
+	if !ok {
+		return nil, false
+	}
+	// short-lived handles: stale references are refused
+	if time.Since(pl.createdAt) > time.Hour {
+		delete(ls.handles, handle)
+		return nil, false
+	}
+	return pl, true
+}
+
+func (ls *liveServer) emit(op string, data map[string]any) {
+	if ls.events != nil {
+		ls.events(op, data)
+	}
+}
+
+func (ls *liveServer) serveHTTP(w http.ResponseWriter, r *http.Request) {
+	if !strings.HasPrefix(r.URL.Path, "/v1/audio/") {
+		http.Error(w, "not found", http.StatusNotFound)
+		return
+	}
+	handle := strings.TrimPrefix(r.URL.Path, "/v1/audio/")
+	handle = strings.TrimSuffix(handle, ".flac")
+	handle = strings.TrimSuffix(handle, ".mp3")
+	pl, ok := ls.trackFor(handle)
+	if !ok {
+		http.Error(w, "not found", http.StatusNotFound)
+		return
+	}
+	size := pl.size
+	w.Header().Set("Content-Type", pl.ctype)
+	w.Header().Set("Accept-Ranges", "bytes")
+
+	if r.Method == http.MethodHead {
+		w.Header().Set("Content-Length", strconv.FormatInt(size, 10))
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+
+	rangeHdr := r.Header.Get("Range")
+	var start, end int64 = 0, size - 1
+	status := http.StatusOK
+	if rangeHdr != "" {
+		if _, err := fmt.Sscanf(rangeHdr, "bytes=%d-%d", &start, &end); err != nil {
+			if _, err2 := fmt.Sscanf(rangeHdr, "bytes=%d-", &start); err2 != nil {
+				http.Error(w, "unsatisfiable", http.StatusRequestedRangeNotSatisfiable)
+				return
+			}
+			end = size - 1
+		}
+		if start >= size || start < 0 || end < start {
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes */%d", size))
+			http.Error(w, "range not satisfiable", http.StatusRequestedRangeNotSatisfiable)
+			return
+		}
+		if end >= size {
+			end = size - 1
+		}
+		status = http.StatusPartialContent
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, size))
+	}
+	w.Header().Set("Content-Length", strconv.FormatInt(end-start+1, 10))
+	w.WriteHeader(status)
+
+	body, err := pl.src.Open(start)
+	if err != nil {
+		ls.emit("stream_error", map[string]any{"handle": handle, "detail": err.Error()})
+		return
+	}
+	defer body.Close()
+
+	ls.emit("stream_opened", map[string]any{
+		"handle": handle, "item": pl.trackID,
+		"range_start": start, "range_end": end, "size": size,
+	})
+	cr := &countingReader{
+		r: body,
+		onBytes: func(sent int64) {
+			if sent >= 4096 && sent%4096 < 8192 {
+				ls.emit("stream_progress", map[string]any{
+					"handle": handle, "item": pl.trackID, "bytes": sent,
+				})
+			}
+		},
+	}
+	io.CopyN(w, cr, end-start+1)
+	ls.emit("stream_done", map[string]any{
+		"handle": handle, "item": pl.trackID, "bytes": cr.sent,
+	})
+}
+
+// shortID keeps handles compact (Yandex ids are long).
+func shortID(trackID string) string {
+	if len(trackID) <= 12 {
+		return trackID
+	}
+	return trackID[:12]
+}
