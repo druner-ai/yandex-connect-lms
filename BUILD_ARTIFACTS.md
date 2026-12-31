@@ -38,8 +38,8 @@ make repo REPO_URL=https://... # repo.xml (только при реальном 
 
 | файл | sha256 |
 |---|---|
-| YandexConnect-0.0.11.zip | 2f79eaf7b43d5a112127ebe8f6733ec2497eb67aa2dfef2d72af9f5e08ab6ede (5 356 148 Б) |
-| YandexConnect-0.0.11-diagnostic.zip | 9f02e60189c6e7527e1050457d99a6321626ecea3976a7a9fbc34a81d8bf7a6f (8 078 342 Б) |
+| YandexConnect-0.0.11.zip | e45f14c3d1cb879973bede640301bdd0a03554ada5261c8df22a572aafc4d8b8 |
+| YandexConnect-0.0.11-diagnostic.zip | e14aaa957f67dab1fd5e1c480a26966e869a36414194da685a962d4c57f38a2e |
 
 ## 5. Порядок поставки
 1. Стендовые тесты проходят (P0-C, IPC, прокси).

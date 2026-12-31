@@ -74,6 +74,12 @@ func runSelfTest(stateDir string) int {
 	report("tls-ca", caOK, caDetail)
 
 	if stateDir != "" {
+		if err := os.MkdirAll(stateDir, 0700); err != nil {
+			report("state-write", false, "cannot create state dir: "+err.Error())
+			stateDir = ""
+		}
+	}
+	if stateDir != "" {
 		p := stateDir + "/selftest.probe"
 		v := fmt.Sprintf("probe-%d", os.Getpid())
 		if err := os.WriteFile(p, []byte(v), 0600); err != nil {
