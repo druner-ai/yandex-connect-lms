@@ -403,9 +403,17 @@ func (c *ynisonClient) run() error {
 		return err
 	}
 
+	// Keepalive pings: the server answers every ping with a PONG and keeps
+	// the session alive while pings flow (verified by the /tmp/ynprobe probe).
+	// Start it UNCONDITIONALLY — if the redirect response omits
+	// keep_alive_params, fall back to the default 60s, otherwise the
+	// connection goes radio-silent and the server eventually closes it
+	// (close 1005) or our own watchdog would have to kill it.
+	ka := 60
 	if redir.KeepAlive != nil && redir.KeepAlive.TimeSeconds > 0 {
-		go c.keepAlive(conn, time.Duration(redir.KeepAlive.TimeSeconds)*time.Second)
+		ka = redir.KeepAlive.TimeSeconds
 	}
+	go c.keepAlive(conn, time.Duration(ka)*time.Second)
 
 	for {
 		select {
@@ -413,13 +421,14 @@ func (c *ynisonClient) run() error {
 			return nil
 		default:
 		}
-		// NOTE: no read deadline here. The server sends frames only on
-		// state changes and stays silent while idle; it does NOT answer
-		// RFC6455 pings, so a hard deadline (previously 2 minutes) killed
-		// every healthy idle connection with "i/o timeout" and made the
-		// helper reconnect-thrash (which in turn got the device banned with
-		// 400090001 go-away). Dead peers are detected by TCP keepalive and
-		// the server's own close when our keepalive pings stop.
+		// NOTE: no read deadline here. The server pushes frames only on
+		// state changes and can stay silent for a long time; a hard
+		// deadline (previously 2 minutes) is both unnecessary — keepalive
+		// pings every 60s are answered with PONGs (verified by probe) —
+		// and harmful when the ping path hiccups: it killed healthy idle
+		// sessions with "i/o timeout", the reconnect thrash then got the
+		// device kicked with 400090001 go-away. Dead peers are detected by
+		// TCP keepalive and the server's own close.
 		_, frame, err := conn.ReadMessage()
 		if err != nil {
 			return err

@@ -86,3 +86,9 @@ SHA-1 релизного ZIP 0.0.16 (для repo.xml): b3c41a174c6858c9989056a61
 |---|---|
 | YandexConnect-0.0.17.zip | adff4902ec9e8b1c602436918b2548984e7818704b8b21c722cda6070309b883 |
 SHA-1 релизного ZIP 0.0.17 (для repo.xml): 98e698c071abcfbd9d4322c98c0819e439a73649
+
+## 0.0.18 (31.12.2026) — unconditional keepalive
+| Артефакт | SHA-256 |
+|---|---|
+| YandexConnect-0.0.18.zip | 23d7fa8a0e630583d2fa5468bd63ae1485b8e4bd747884a31ebf0261565c3d15 |
+SHA-1 релизного ZIP 0.0.18 (для repo.xml): a483272579f6422195fcee240f16526db842d4ee

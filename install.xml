@@ -3,7 +3,7 @@
 	<name>PLUGIN_YANDEXCONNECT</name>
 	<module>Plugins::YandexConnect::Plugin</module>
 	<title>Yandex Connect</title>
-	<version>0.0.17</version>
+	<version>0.0.18</version>
 	<type>2</type>
 	<targetApplication>
 		<id>SqueezeCenter</id>
