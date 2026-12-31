@@ -123,7 +123,7 @@ func (ls *liveServer) headSize(rawURL string) (int64, error) {
 	if ls.helper.ynison != nil {
 		reqh.Header.Set("Authorization", "OAuth "+ls.helper.ynison.token)
 	}
-	resp, err := http.DefaultClient.Do(reqh)
+	resp, err := ls.helper.http.Do(reqh)
 	if err != nil {
 		return 0, fmt.Errorf("cdn HEAD: %w", err)
 	}

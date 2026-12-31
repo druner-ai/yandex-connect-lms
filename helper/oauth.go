@@ -55,7 +55,7 @@ func (h *helper) cmdAuthBegin(req *request) {
 	form.Set("client_id", oauthClientID)
 	form.Set("device_id", h.deviceID)
 	form.Set("device_name", h.deviceName)
-	r, err := http.Post(oauthDeviceURL, "application/x-www-form-urlencoded",
+	r, err := h.http.Post(oauthDeviceURL, "application/x-www-form-urlencoded",
 		strings.NewReader(form.Encode()))
 	if err != nil {
 		h.sendResponse(req, false, nil, &ipcError{Code: "AUTH_BEGIN_FAILED", Detail: err.Error()})
@@ -99,7 +99,7 @@ func (h *helper) cmdAuthPoll(req *request) {
 	form.Set("code", h.oauth.DeviceCode)
 	form.Set("client_id", oauthClientID)
 	form.Set("client_secret", oauthClientSecret)
-	r, err := http.Post(oauthTokenURL, "application/x-www-form-urlencoded",
+	r, err := h.http.Post(oauthTokenURL, "application/x-www-form-urlencoded",
 		strings.NewReader(form.Encode()))
 	if err != nil {
 		h.sendResponse(req, false, nil, &ipcError{Code: "AUTH_POLL", Detail: err.Error()})

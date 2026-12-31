@@ -200,6 +200,11 @@ type cdnSource struct {
 	ctype string
 }
 
+// outHTTP bounds every external call: http.DefaultClient has no timeout, and
+// a stalled CDN/Yandex peer would block the single-threaded helper forever
+// (the plugin's rpc then hangs until the peer gives up).
+var outHTTP = &http.Client{Timeout: 15 * time.Second}
+
 func (s *cdnSource) Open(offset int64) (io.ReadCloser, error) {
 	reqh, err := http.NewRequest(http.MethodGet, s.url, nil)
 	if err != nil {
@@ -211,7 +216,7 @@ func (s *cdnSource) Open(offset int64) (io.ReadCloser, error) {
 	if offset > 0 {
 		reqh.Header.Set("Range", fmt.Sprintf("bytes=%d-", offset))
 	}
-	resp, err := http.DefaultClient.Do(reqh)
+	resp, err := outHTTP.Do(reqh)
 	if err != nil {
 		return nil, err
 	}

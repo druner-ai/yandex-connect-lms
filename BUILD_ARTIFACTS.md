@@ -68,3 +68,9 @@ SHA-1 релизного ZIP 0.0.13: 24b6cbad765f4829f0271125cd455d18aa277cfa
 | YandexConnect-0.0.14.zip | 0b66f910b3a0ae048af0ec6d97a5880129636e56dfe7948519a025a5bacff45e |
 | YandexConnect-0.0.14-diagnostic.zip | d869f816db617b81f7837863229155da8d0a4dfe5f5a80408e4bc03e1bb62621 |
 SHA-1 релизного ZIP 0.0.14 (для repo.xml): ce6b0ea87470fe5720afd85498b43b59d8a68943
+
+## 0.0.15 (31.12.2026) — bounded HTTP timeouts
+| Артефакт | SHA-256 |
+|---|---|
+| YandexConnect-0.0.15.zip | c42fbd42b551a288e402361f865d351c986857aadc83283b05a2f4bc11d420d4 |
+SHA-1 релизного ZIP 0.0.15 (для repo.xml): ba4ef100721947c891bea3a1869ce61b8c692ffc
