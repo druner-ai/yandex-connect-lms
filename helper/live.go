@@ -243,3 +243,15 @@ func shortID(trackID string) string {
 	}
 	return trackID[:12]
 }
+
+// atoi64 parses a proto3-JSON int64 (string on the wire).
+func atoi64(s string) int64 {
+	if s == "" {
+		return 0
+	}
+	n, err := strconv.ParseInt(s, 10, 64)
+	if err != nil {
+		return 0
+	}
+	return n
+}

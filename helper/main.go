@@ -26,6 +26,8 @@ func main() {
 	stateDir := flag.String("state-dir", "", "persistent state directory")
 	fixtureManifest := flag.String("fixture-manifest", "", "path to fixture tracks manifest (test mode)")
 	fixtureThrottle := flag.Bool("fixture-throttle", false, "deliver fixture streams in realtime (diagnostic playback tests)")
+	deviceName := flag.String("device-name", "", "device title shown in the Yandex Music app")
+	deviceID := flag.String("device-id", "", "Ynison device id override (12 hex); derived from the token if empty")
 	flag.Parse()
 
 	if *showVersion {
@@ -43,6 +45,8 @@ func main() {
 	}
 
 	h := newHelper(*stateDir, *fixtureManifest, *fixtureThrottle)
+	h.deviceName = *deviceName
+	h.deviceID = *deviceID
 	// IPC writer must be live before any event is emitted.
 	h.out = bufio.NewWriterSize(os.Stdout, 1<<16)
 	if h.fixture != nil {

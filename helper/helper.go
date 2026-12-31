@@ -248,13 +248,17 @@ func (h *helper) cmdConnect(req *request) {
 		return
 	}
 	yn := h.ynison
+	h.mu.Unlock()
 	if yn == nil {
 		if tok := h.loadTokens(); tok != nil {
+			// NB: armYnison takes h.mu internally — call it unlocked
+			// (cmdConnect must not hold h.mu here or it deadlocks).
 			h.armYnison(tok)
+			h.mu.Lock()
 			yn = h.ynison
+			h.mu.Unlock()
 		}
 	}
-	h.mu.Unlock()
 	if yn == nil {
 		h.sendResponse(req, false, nil, &ipcError{Code: "AUTH_REQUIRED", Detail: "sign in first"})
 		return
@@ -312,7 +316,12 @@ func (h *helper) cmdYnisonReport(req *request) {
 		h.sendResponse(req, false, nil, &ipcError{Code: "AUTH_REQUIRED"})
 		return
 	}
-	st := &ynisonStatus{ProgressMS: d.ProgressMS, DurationMS: d.DurationMS, Paused: d.Paused, PlaybackSpeed: 1}
+	st := &ynisonStatus{
+		ProgressMS:    fmt.Sprintf("%d", d.ProgressMS),
+		DurationMS:    fmt.Sprintf("%d", d.DurationMS),
+		Paused:        d.Paused,
+		PlaybackSpeed: 1,
+	}
 	if err := yn.send(ynisonStatusRequest(deviceID, st)); err != nil {
 		h.sendResponse(req, false, nil, &ipcError{Code: "YNS_DISCONNECTED", Detail: err.Error()})
 		return
@@ -397,8 +406,8 @@ func (h *helper) onYnisonState(st *ynisonStateFrame) {
 	if st.PlayerState.Status != nil {
 		s := st.PlayerState.Status
 		data["paused"] = s.Paused
-		data["progress_ms"] = s.ProgressMS
-		data["duration_ms"] = s.DurationMS
+		data["progress_ms"] = atoi64(s.ProgressMS)
+		data["duration_ms"] = atoi64(s.DurationMS)
 		data["playback_speed"] = s.PlaybackSpeed
 	}
 	if q.CurrentPlayableIdx >= 0 && q.CurrentPlayableIdx < len(q.PlayableList) {

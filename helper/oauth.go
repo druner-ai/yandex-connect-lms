@@ -13,6 +13,8 @@
 package main
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -129,11 +131,28 @@ func (h *helper) armYnison(tok *oauthTokenResponse) {
 		title = "Daphile Hi-Fi"
 	}
 	h.mu.Unlock()
+	if deviceID == "" {
+		deviceID = h.deriveDeviceID(tok)
+	}
 	h.ynison = newYnisonClient(deviceID, title, tok.AccessToken)
 	h.ynison.onState = h.onYnisonState
 	h.ynison.onError = func(msg string) {
 		h.sendEvent("ynison_error", map[string]any{"detail": msg})
 	}
+}
+
+// deriveDeviceID returns a stable 12-hex Ynison device id: persisted in the
+// state dir, derived from the token on first use (same approach as the
+// reference yandex-music-api: sha256 of the token, first 12 hex chars).
+func (h *helper) deriveDeviceID(tok *oauthTokenResponse) string {
+	p := filepath.Join(h.stateDir, "device_id")
+	if b, err := os.ReadFile(p); err == nil && len(b) >= 12 {
+		return string(b[:12])
+	}
+	sum := sha256.Sum256([]byte("ynison-device:" + tok.AccessToken))
+	id := hex.EncodeToString(sum[:6]) // 12 hex chars
+	os.WriteFile(p, []byte(id), 0600)
+	return id
 }
 
 // persistTokens stores tokens in the private state dir (0600), the same

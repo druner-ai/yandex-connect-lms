@@ -7,7 +7,7 @@
     <plugin name="YandexConnect" creator="Andrei Tochenyi" email="druner@gmail.com"
             link="https://github.com/druner-ai/yandex-connect-lms"
             minTarget="9.0" maxTarget="*"
-            sha="24b6cbad765f4829f0271125cd455d18aa277cfa"
+            sha="92cda0ef037e463f81b77875f088ba8fbb60350f"
             url="https://github.com/druner-ai/yandex-connect-lms/releases/download/v0.0.13/YandexConnect-0.0.12.zip"
             version="0.0.13">
       <title lang="EN">Yandex Music Connect (Ynison)</title>

@@ -58,6 +58,6 @@ SHA-1 релизного ZIP для repo.xml: `c1423e851f1836a046c9135032962eb26
 2. Диагностический ZIP отдаётся владельцу для проверки.
 3. На рабочую Daphile ничего не устанавливается без отдельного
    согласования (SPEC v2).
-| YandexConnect-0.0.13.zip | 4453ac7e9af3d191c0ff1b0c84344f15242ee728a87ffd1048ece0d4f5b5b26b |
-| YandexConnect-0.0.13-diagnostic.zip | 02537a4ac2e9ba01e75929d55a6eb092b5a0cf4c32b53569fce1334ad3616f34 |
+| YandexConnect-0.0.13.zip | ce8b09e442925d47d978f7a25c8c45cac1d9ea1059857d4e51c29bb87a25609e |
+| YandexConnect-0.0.13-diagnostic.zip | 675f0e0f866753b31bca090508240125c84d4180a35b655205cdb98fa90deca2 |
 SHA-1 релизного ZIP 0.0.13: 24b6cbad765f4829f0271125cd455d18aa277cfa

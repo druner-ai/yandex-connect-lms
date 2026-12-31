@@ -49,101 +49,102 @@ const (
 // ---- redirect ----------------------------------------------------------------
 
 type ynisonRedirect struct {
-	Host           string          `json:"host"`
-	RedirectTicket string          `json:"redirectTicket"`
-	SessionID      int64           `json:"sessionId"`
-	KeepAlive      *ynisonKeepAlive `json:"keepAliveParams"`
+	Host           string           `json:"host"`
+	RedirectTicket string           `json:"redirect_ticket"`
+	SessionID      string           `json:"session_id"` // string on the wire
+	KeepAlive      *ynisonKeepAlive `json:"keep_alive_params"`
 }
 
 type ynisonKeepAlive struct {
-	TimeSeconds    int `json:"keepAliveTimeSeconds"`
-	TimeoutSeconds int `json:"keepAliveTimeoutSeconds"`
+	TimeSeconds    int `json:"keep_alive_time_seconds"`
+	TimeoutSeconds int `json:"keep_alive_timeout_seconds"`
 }
 
-// ---- ynison wire models (server frames, camelCase) ---------------------------
+// ---- ynison wire models (server frames, snake_case; requests are camelCase) ----
 
 type ynisonStateFrame struct {
-	PlayerState           *ynisonPlayerState `json:"playerState"`
-	Devices               []ynisonDevice     `json:"devices"`
-	ActiveDeviceID        *string            `json:"activeDeviceIdOptional"`
-	TimestampMS           int64              `json:"timestampMs"`
-	Rid                   string             `json:"rid"`
-	Error                 *ynisonServerError `json:"error"`
+	PlayerState    *ynisonPlayerState `json:"player_state"`
+	Devices        []ynisonDevice     `json:"devices"`
+	ActiveDeviceID *string            `json:"active_device_id_optional"`
+	TimestampMS    string             `json:"timestamp_ms"`
+	Rid            string             `json:"rid"`
+	Error          *ynisonServerError `json:"error"`
 }
 
 type ynisonServerError struct {
-	Message     string `json:"message"`
-	GRPCCode    int    `json:"grpcCode"`
-	HTTPCode    int    `json:"httpCode"`
-	ErrorCode   string `json:"errorCode"`
-	BackoffMS   int    `json:"backoffMs"`
-	GoAwaySec   int    `json:"goAwaySeconds"`
+	Message    string `json:"message"`
+	GRPCCode   int    `json:"grpc_code"`
+	HTTPCode   int    `json:"http_code"`
+	ErrorCode  string `json:"error_code"`
+	BackoffMS  int    `json:"backoff_ms"`
+	GoAwaySec  int    `json:"go_away_seconds"`
 }
 
 type ynisonPlayerState struct {
-	PlayerQueue *ynisonPlayerQueue `json:"playerQueue"`
+	PlayerQueue *ynisonPlayerQueue `json:"player_queue"`
 	Status      *ynisonStatus      `json:"status"`
 	Device      *ynisonDevice      `json:"device"`
 }
 
 type ynisonPlayerQueue struct {
-	EntityID            string         `json:"entityId"`
-	EntityType          string         `json:"entityType"`
-	CurrentPlayableIdx  int            `json:"currentPlayableIndex"`
-	PlayableList        []ynisonPlayable `json:"playableList"`
-	Options             *ynisonOptions `json:"options"`
-	Version             *ynisonVersion `json:"version"`
-	FromOptional        string         `json:"fromOptional"`
+	EntityID           string           `json:"entity_id"`
+	EntityType         string           `json:"entity_type"`
+	CurrentPlayableIdx int              `json:"current_playable_index"`
+	PlayableList       []ynisonPlayable `json:"playable_list"`
+	Options            *ynisonOptions   `json:"options"`
+	Version            *ynisonVersion   `json:"version"`
+	FromOptional       string           `json:"from_optional"`
 }
 
 type ynisonPlayable struct {
-	PlayableID        string            `json:"playableId"`
-	AlbumID           *string           `json:"albumIdOptional"`
-	PlayableType      string            `json:"playableType"`
-	From              string            `json:"from"`
-	Title             string            `json:"title"`
-	CoverURL          *string           `json:"coverUrlOptional"`
-	NavigationID      *string           `json:"navigationIdOptional"`
-	PlaybackActionID  *string           `json:"playbackActionIdOptional"`
+	PlayableID       string  `json:"playable_id"`
+	AlbumID          *string `json:"album_id_optional"`
+	PlayableType     string  `json:"playable_type"`
+	From             string  `json:"from"`
+	Title            string  `json:"title"`
+	CoverURL         *string `json:"cover_url_optional"`
+	NavigationID     *string `json:"navigation_id_optional"`
+	PlaybackActionID *string `json:"playback_action_id_optional"`
 }
 
 type ynisonOptions struct {
-	RepeatMode string `json:"repeatMode"`
+	RepeatMode string `json:"repeat_mode"`
 }
 
 type ynisonStatus struct {
-	ProgressMS    int64          `json:"progressMs"`
-	DurationMS    int64          `json:"durationMs"`
+	// int64 fields arrive as JSON strings (proto3 JSON convention)
+	ProgressMS    string         `json:"progress_ms"`
+	DurationMS    string         `json:"duration_ms"`
 	Paused        bool           `json:"paused"`
-	PlaybackSpeed float64        `json:"playbackSpeed"`
+	PlaybackSpeed float64        `json:"playback_speed"`
 	Version       *ynisonVersion `json:"version"`
 }
 
 type ynisonVersion struct {
-	DeviceID    string `json:"deviceId"`
-	Version     int64  `json:"version"`
-	TimestampMS int64  `json:"timestampMs"`
+	DeviceID    string `json:"device_id"`
+	Version     string `json:"version"`
+	TimestampMS string `json:"timestamp_ms"`
 }
 
 type ynisonDevice struct {
-	Info               *ynisonDeviceInfo     `json:"info"`
-	Capabilities       *ynisonDeviceCaps     `json:"capabilities"`
-	VolumeInfo         *ynisonDeviceVolume   `json:"volumeInfo"`
-	IsCurrentlyActive  bool                  `json:"isCurrentlyActive"`
+	Info              *ynisonDeviceInfo   `json:"info"`
+	Capabilities      *ynisonDeviceCaps   `json:"capabilities"`
+	VolumeInfo        *ynisonDeviceVolume `json:"volume_info"`
+	IsCurrentlyActive bool                `json:"is_currently_active"`
 }
 
 type ynisonDeviceInfo struct {
-	DeviceID   string `json:"deviceId"`
+	DeviceID   string `json:"device_id"`
 	Title      string `json:"title"`
 	Type       string `json:"type"`
-	AppName    string `json:"appName"`
-	AppVersion string `json:"appVersion"`
+	AppName    string `json:"app_name"`
+	AppVersion string `json:"app_version"`
 }
 
 type ynisonDeviceCaps struct {
-	CanBePlayer            bool `json:"canBePlayer"`
-	CanBeRemoteController  bool `json:"canBeRemoteController"`
-	VolumeGranularity      int  `json:"volumeGranularity"`
+	CanBePlayer           bool `json:"can_be_player"`
+	CanBeRemoteController bool `json:"can_be_remote_controller"`
+	VolumeGranularity     int  `json:"volume_granularity"`
 }
 
 type ynisonDeviceVolume struct {
@@ -196,14 +197,15 @@ func ynisonStatusRequest(deviceID string, status *ynisonStatus) ynisonRequest {
 	return ynisonRequest{
 		"updatePlayingStatus": map[string]any{
 			"playingStatus": map[string]any{
+				// proto3 JSON: int64 fields travel as strings
 				"progressMs":    status.ProgressMS,
 				"durationMs":    status.DurationMS,
 				"paused":        status.Paused,
 				"playbackSpeed": 1,
 				"version": map[string]any{
 					"deviceId":    deviceID,
-					"version":     newVersionNumber(),
-					"timestampMs": nowMS(),
+					"version":     fmt.Sprintf("%d", newVersionNumber()),
+					"timestampMs": fmt.Sprintf("%d", nowMS()),
 				},
 			},
 		},
@@ -230,20 +232,20 @@ func ynisonChangeTrackRequest(deviceID string, state *ynisonPlayerState, delta i
 					"options":              map[string]any{"repeatMode": "NONE"},
 					"version": map[string]any{
 						"deviceId":    deviceID,
-						"version":     newVersionNumber(),
-						"timestampMs": nowMS(),
+						"version":     fmt.Sprintf("%d", newVersionNumber()),
+						"timestampMs": fmt.Sprintf("%d", nowMS()),
 					},
 					"fromOptional": q.FromOptional,
 				},
 				"status": map[string]any{
-					"progressMs":    0,
-					"durationMs":    0,
+					"progressMs":    "0", // proto3 JSON: int64 as string
+					"durationMs":    "0",
 					"paused":        false,
 					"playbackSpeed": 1,
 					"version": map[string]any{
 						"deviceId":    deviceID,
-						"version":     newVersionNumber(),
-						"timestampMs": nowMS(),
+						"version":     fmt.Sprintf("%d", newVersionNumber()),
+						"timestampMs": fmt.Sprintf("%d", nowMS()),
 					},
 				},
 			},
@@ -296,7 +298,7 @@ func (c *ynisonClient) deviceInfoJSON(redirect *ynisonRedirect) string {
 	}
 	if redirect != nil {
 		out["Ynison-Redirect-Ticket"] = redirect.RedirectTicket
-		out["Ynison-Session-Id"] = fmt.Sprintf("%d", redirect.SessionID)
+		out["Ynison-Session-Id"] = redirect.SessionID
 	}
 	b, _ := json.Marshal(out)
 	return string(b)

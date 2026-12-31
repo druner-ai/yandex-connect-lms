@@ -101,6 +101,8 @@ sub _spawn {
 	my $manifest = $dir ? catfile($dir, 'fixtures', 'manifest.json') : '';
 	my @args = ('--state-dir', $stateDir);
 	push @args, ('--fixture-manifest', $manifest) if $manifest && -f $manifest;
+	# Ynison device title shown in the Yandex Music app.
+	push @args, ('--device-name', 'Daphile Hi-Fi');
 	# Diagnostic only: realtime fixture delivery for playback tests.
 	my $throttle = eval { Slim::Utils::Prefs::preferences('plugin.yandexconnect')->get('fixture_realtime') } || 0;
 	push @args, '--fixture-throttle' if $throttle;
@@ -361,14 +363,17 @@ sub _event {
 	my $op = $msg->{op};
 	if ($op eq 'ready') {
 		$log->info("helper event ready: " . ($msg->{data}->{version} || '?'));
+		# Controller re-checks auth and auto-connects Ynison (P0-B1).
+		Plugins::YandexConnect::Controller::on_helper_event($msg) if defined &Plugins::YandexConnect::Controller::on_helper_event;
 	} elsif ($op eq 'health') {
 		$helperPort = $msg->{data}->{port} if $msg->{data}->{port};
 	} elsif ($op eq 'stream_opened' || $op eq 'stream_progress' || $op eq 'stream_done') {
 		# Audio-proxy stream lifecycle from the helper HTTP origin.
 		Plugins::YandexConnect::Controller::on_stream_event($msg)
 			if defined &Plugins::YandexConnect::Controller::on_stream_event;
-	} elsif ($op eq 'snapshot' || $op eq 'connection' || $op eq 'auth_changed' || $op eq 'stream_error' || $op eq 'format') {
-		# Forward provider events to the controller (P1+).
+	} elsif ($op eq 'snapshot' || $op eq 'connection' || $op eq 'auth_changed' || $op eq 'stream_error' || $op eq 'format'
+		|| $op eq 'ready' || $op =~ /^ynison_/) {
+		# Forward provider/ynison events to the controller (P0-B1+).
 		Plugins::YandexConnect::Controller::on_helper_event($msg) if defined &Plugins::YandexConnect::Controller::on_helper_event;
 	}
 }
