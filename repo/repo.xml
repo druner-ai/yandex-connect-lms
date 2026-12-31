@@ -14,5 +14,15 @@
       <desc lang="EN">Control your Squeezebox from the official Yandex Music app via Ynison. Lossless FLAC streaming (encraw decryption on the fly). Requires a Yandex Plus subscription.</desc>
       <changes lang="EN">0.0.18: keepalive pings unconditional (60s fallback if redirect omits keep_alive_params — server answers pings with PONGs, silence otherwise kills the session); 0.0.17: stable Ynison session — no hard read deadline, honor 400090001 go-away; 0.0.16: OAuth sign-in fixed.</changes>
     </plugin>
+    <plugin name="QobuzConnect" creator="herr kaste (patched by Andrei Tochenyi)" email="druner@gmail.com"
+            link="https://github.com/kaste/lms-plugin-qobuz-connect"
+            minTarget="8.0" maxTarget="*"
+            sha="1894ea89c3fed9383c0a43fa17f7d0bc022b2571"
+            url="https://github.com/druner-ai/yandex-connect-lms/releases/download/qobuz-connect-0.3.5.1/QobuzConnect-0.3.5.1.zip"
+            version="0.3.5.1">
+      <title lang="EN">Qobuz Connect</title>
+      <category>musicservices</category>
+      <desc lang="EN">Play from the Qobuz apps on your LMS players: they show up there as Qobuz Connect devices, for every account in the Qobuz plugin. Needs the Qobuz plugin. 0.3.5.1: pure-perl Protocol::WebSocket bundled (works on Daphile without CPAN).</desc>
+    </plugin>
   </plugins>
 </extensions>
