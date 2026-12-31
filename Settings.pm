@@ -73,7 +73,6 @@ sub handler {
 		$prefs->set('player_id', $paramRef->{'player'});
 	}
 
-	# P0-C stand button: play a fixture item through yc:// (test mode only).
 	if ($paramRef->{'play_fixture'}) {
 		my $item = $paramRef->{'fixture_item'} || 'q1';
 		my $playerId = $paramRef->{'player'} || $prefs->get('player_id');
@@ -87,21 +86,60 @@ sub handler {
 		$paramRef->{'env_check_result'} = 'play_fixture: ' . ($res->{ok} ? 'PREPARING (see log)' : 'FAILED ' . ($res->{code} || '?'));
 	}
 
-	# Data for the template.
-	$paramRef->{'helper_status'} = Plugins::YandexConnect::Supervisor::status_text();
-	$paramRef->{'helper_version'} = Plugins::YandexConnect::Supervisor::helper_version();
-	$paramRef->{'device_id'} = $prefs->get('device_id') || '';
-	$paramRef->{'controller_state'} = Plugins::YandexConnect::Controller::state();
-	my @players;
-	for my $client (Slim::Player::Client::clients()) {
-		push @players, { id => $client->id, name => $client->name };
-	}
-	$paramRef->{'players'} = \@players;
-	$paramRef->{'selected_player'} = $prefs->get('player_id') || '';
-	$paramRef->{'transport_mode'} = $prefs->get('transport_mode') || 'custom_protocol';
-	$paramRef->{'fixture_realtime'} = $prefs->get('fixture_realtime') || 0;
+	# Yandex Music sign-in (P0-B1): OAuth device flow driven from this page.
+	# The page POSTs auth.begin -> user gets a code; auth.poll checks for
+	# completion. The access token itself is never shown nor logged.
+	my $finish = sub {
+		$paramRef->{'helper_status'} = Plugins::YandexConnect::Supervisor::status_text();
+		$paramRef->{'helper_version'} = Plugins::YandexConnect::Supervisor::helper_version();
+		$paramRef->{'device_id'} = $prefs->get('device_id') || '';
+		$paramRef->{'controller_state'} = Plugins::YandexConnect::Controller::state();
+		my @players;
+		for my $cl (Slim::Player::Client::clients()) {
+			push @players, { id => $cl->id, name => $cl->name };
+		}
+		$paramRef->{'players'} = \@players;
+		$paramRef->{'selected_player'} = $prefs->get('player_id') || '';
+		$paramRef->{'transport_mode'} = $prefs->get('transport_mode') || 'custom_protocol';
+		$paramRef->{'fixture_realtime'} = $prefs->get('fixture_realtime') || 0;
+		$class->SUPER::handler($client, $paramRef, $callback);
+	};
 
-	$class->SUPER::handler($client, $paramRef, $callback);
+	if ($paramRef->{'auth_begin'}) {
+		Plugins::YandexConnect::Supervisor::rpc('auth.begin', {}, sub {
+			my ($res, $err) = @_;
+			if ($err) {
+				$paramRef->{'auth_message'} = 'error: ' . ($err->{detail} || $err->{code});
+			} else {
+				$paramRef->{'auth_message'} = sprintf('Введите код %s на %s, затем нажмите «Проверить».',
+					$res->{user_code}, $res->{verification_url});
+				$paramRef->{'auth_pending'} = 1;
+			}
+			$finish->();
+		});
+		return;
+	}
+
+	if ($paramRef->{'auth_poll'}) {
+		Plugins::YandexConnect::Supervisor::rpc('auth.poll', {}, sub {
+			my ($res, $err) = @_;
+			if ($err) {
+				my $d = $err->{detail} || '';
+				$paramRef->{'auth_message'} = 'Пока не подтверждено. Введите код и нажмите «Проверить» снова.'
+					if $d =~ /authorization_pending|slow_down/;
+				$paramRef->{'auth_message'} ||= 'error: ' . ($d || $err->{code});
+				$paramRef->{'auth_pending'} = 1;
+			} else {
+				$paramRef->{'auth_message'} = 'Вход выполнен. Ynison подключается.';
+				$paramRef->{'auth_pending'} = 0;
+			}
+			$finish->();
+		});
+		return;
+	}
+
+	# Data for the template.
+	$finish->();
 }
 
 1;

@@ -403,6 +403,14 @@ sub on_helper_event {
 		set_state($cloudActive ? 'CONNECTING' : 'IDLE');
 	} elsif ($op eq 'stream_error') {
 		set_state('ERROR');
+	} elsif ($op eq 'auth_changed') {
+		my $st = $msg->{data}->{state} || '';
+		$log->info("auth_changed: $st");
+		if ($st eq 'authorized') {
+			set_state('NEED_AUTH') if $state eq 'OFF';
+		} elsif ($st eq 'none') {
+			set_state('OFF') if $state eq 'NEED_AUTH';
+		}
 	}
 }
 

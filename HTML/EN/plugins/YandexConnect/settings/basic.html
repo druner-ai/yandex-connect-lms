@@ -40,6 +40,14 @@
 		</select>
 	[% END %]
 
+	[% IF auth_message %]
+		<div class="yandexconnect-auth-message">[% auth_message %]</div>
+	[% END %]
+	[% WRAPPER setting title="Яндекс.Музыка (Ynison)" desc="Штатное приложение Яндекс.Музыки управляет этим плеером. Вход — через код подтверждения." %]
+		<input type="submit" class="stdbutton" name="auth_begin" value="Начать вход" />
+		[% IF auth_pending %]<input type="submit" class="stdbutton" name="auth_poll" value="Проверить" />[% END %]
+	[% END %]
+
 	[% WRAPPER setting title="Fixture realtime delivery (diagnostic)" desc="" %]
 		<input type="checkbox" class="stdedit" name="pref_fixture_realtime" id="pref_fixture_realtime" value="1" [% IF fixture_realtime %]checked[% END %] />
 	[% END %]

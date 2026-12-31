@@ -12,6 +12,7 @@ import (
 	"bufio"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"sync"
@@ -32,12 +33,17 @@ type helper struct {
 	fixtureErr   string // "" | FIXTURE_* code
 	fixtureError string // human detail for fixtureErr
 
+	http   *http.Client     // shared for Yandex API / OAuth / redirector
+	ynison *ynisonClient    // nil until ynison mode is configured
+	oauth  *oauthDeviceFlow // pending device-code flow
+
 	connMode string // "fixture" | "" (not connected)
 }
 
 func newHelper(stateDir, manifest string, throttle bool) *helper {
 	h := &helper{stateDir: stateDir}
 	os.MkdirAll(stateDir, 0700)
+	h.http = &http.Client{Timeout: 15e9}
 	if manifest != "" {
 		fs, ferr := loadFixture(manifest)
 		if ferr != nil {
@@ -103,7 +109,7 @@ func (h *helper) dispatch(req *request) {
 		h.cmdHello(req)
 	case "configure":
 		h.cmdConfigure(req)
-	case "auth.begin", "auth.status", "auth.logout":
+	case "auth.begin", "auth.poll", "auth.status", "auth.logout":
 		h.cmdAuth(req)
 	case "connect":
 		h.cmdConnect(req)
@@ -189,11 +195,16 @@ func (h *helper) cmdAuth(req *request) {
 	case "auth.begin":
 		if mode == "fixture" {
 			h.sendResponse(req, true, map[string]any{"state": "fixture"}, nil)
+		} else if h.fixtureErr != "" {
+			h.sendResponse(req, false, nil, h.fixtureModeError())
 		} else {
-			// Live mode: interactive provider sign-in is not implemented yet (P1).
-			h.sendResponse(req, false, nil, &ipcError{Code: "AUTH_REQUIRED", Detail: "interactive sign-in lands in P1"})
+			h.cmdAuthBegin(req)
 		}
+	case "auth.poll":
+		h.cmdAuthPoll(req)
 	case "auth.logout":
+		h.ynison = nil
+		h.persistTokens(nil)
 		h.sendResponse(req, true, map[string]any{"state": "none"}, nil)
 	}
 }
