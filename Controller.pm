@@ -68,6 +68,7 @@ my $ynisonPaused   = 0;   # server-side pause flag
 my $ynisonDurMs    = 0;
 my $ynisonReportedPaused = -1;  # last pause state we pushed back (-1 = none)
 my $ynisonItem     = '';  # handle currently driven by ynison
+my $ynisonStateSeen = 0;  # diag counter for throttled logging
 
 sub state        { return $state }
 sub cloud_active { return $cloudActive }
@@ -462,7 +463,17 @@ sub on_helper_event {
 sub _apply_ynison_state {
 	my ($d) = @_;
 
-	$ynisonActive   = $d->{is_active} ? 1 : 0;
+	my $activeNow = $d->{is_active} ? 1 : 0;
+	$ynisonStateSeen++;
+	# Throttled diag: every 10th frame, plus every active-state transition.
+	if ($ynisonStateSeen % 10 == 1 || $activeNow != $ynisonActive) {
+		my $pl = $d->{playable} || {};
+		$log->info(sprintf("ynison state #%d active=%d paused=%d playable=%s title=%s dur_ms=%s",
+			$ynisonStateSeen, $activeNow, ($d->{paused} ? 1 : 0),
+			($pl->{playable_id} || ''), ($pl->{title} || ''), ($d->{duration_ms} || 0)));
+	}
+
+	$ynisonActive   = $activeNow;
 	$ynisonPaused   = $d->{paused} ? 1 : 0;
 	$ynisonDurMs    = $d->{duration_ms} || 0;
 	my $pl = $d->{playable} || {};
@@ -472,10 +483,16 @@ sub _apply_ynison_state {
 		? Slim::Player::Client::getClient($watchClientId)
 		: _bound_client();
 
-	return unless $client;
+	if (!$client) {
+		$log->warn("ynison: no bound client (player_id='" . ($prefs->get('player_id') || '') . "')");
+		return;
+	}
+
 	return unless $ynisonActive;   # another device is playing: never touch LMS
 
-	if ($playableId && $playableId ne $ynisonPlayable) {
+	# Fire on a new playable, or on any frame when the last one never
+	# actually started (e.g. the frame arrived while no player was bound).
+	if ($playableId && ($playableId ne $ynisonPlayable || ($ynisonItem eq '' && $state ne 'PLAYING' && $state ne 'STREAMING'))) {
 		# The server points at a different track (or a first one).
 		$ynisonPlayable = $playableId;
 		return if $state eq 'PREPARING' || $state eq 'DISPATCHED';
@@ -511,7 +528,7 @@ sub _play_ynison_track {
 	my $myGen   = $generation;
 
 	Plugins::YandexConnect::Supervisor::rpc('prepare',
-		{ track_id => $trackId, title => $title },
+		{ track_id => $trackId, title => $title, duration_ms => int($durMs || 0) },
 		sub {
 			my ($res, $err) = @_;
 			return if $myEpoch != $epoch || $myGen != $generation;

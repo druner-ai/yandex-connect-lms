@@ -41,11 +41,13 @@ sub handler {
 	my ($class, $client, $paramRef, $callback) = @_;
 
 	# POST actions (all idempotent for P0; controller/automaton changes come with P1).
+	# NOTE: fields are named pref_* in the template, so the Slim::Web::Settings
+	# framework saves them itself; here we only apply non-pref defaults.
 	if ($paramRef->{'saveSettings'}) {
 		# Slim::Web::Settings::Base would do this; we mirror it for the fields we own.
-		$prefs->set('enabled', $paramRef->{'enabled'} ? 1 : 0);
-		$prefs->set('device_name', $paramRef->{'device_name'} // 'Daphile Hi-Fi');
-		$prefs->set('quality', $paramRef->{'quality'} // 'prefer_lossless');
+		$prefs->set('device_name', defined $paramRef->{'pref_device_name'} && $paramRef->{'pref_device_name'} ne ''
+			? $paramRef->{'pref_device_name'} : 'Daphile Hi-Fi');
+		$prefs->set('quality', $paramRef->{'pref_quality'} || 'prefer_lossless');
 		# Diagnostic-only switch: yc:// custom protocol vs direct helper HTTP URL.
 		if ($paramRef->{'pref_transport_mode'} &&
 				$paramRef->{'pref_transport_mode'} =~ /^(custom_protocol|direct_http)$/) {
@@ -69,13 +71,9 @@ sub handler {
 		$paramRef->{'env_check_result'} = 'player released';
 	}
 
-	if ($paramRef->{'saveSettings'} && $paramRef->{'player'}) {
-		$prefs->set('player_id', $paramRef->{'player'});
-	}
-
 	if ($paramRef->{'play_fixture'}) {
 		my $item = $paramRef->{'fixture_item'} || 'q1';
-		my $playerId = $paramRef->{'player'} || $prefs->get('player_id');
+		my $playerId = $paramRef->{'pref_player_id'} || $prefs->get('player_id');
 		if ($playerId && !$prefs->get('player_id')) {
 			$prefs->set('player_id', $playerId);
 		}

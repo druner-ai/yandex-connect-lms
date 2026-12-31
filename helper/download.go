@@ -40,18 +40,44 @@ const (
 )
 
 type fileInfoEntry struct {
-	TrackID   string `json:"trackId"`
-	Quality   string `json:"quality"`
-	Codec     string `json:"codec"`
-	Bitrate   int    `json:"bitrate"`
-	Transport string `json:"transport"`
-	URL       string `json:"url"`
-	Key       string `json:"key"`
-	Gain      bool   `json:"gain"`
+	TrackID   string   `json:"trackId"`
+	Quality   string   `json:"quality"`
+	Codec     string   `json:"codec"`
+	Bitrate   int      `json:"bitrate"`
+	Transport string   `json:"transport"`
+	URL       string   `json:"url"`
+	URLs      []string `json:"urls"`
+	Key       string   `json:"key"`
+	Gain      bool     `json:"gain"`
 }
 
 type fileInfoResponse struct {
-	DownloadInfo []fileInfoEntry `json:"downloadInfo"`
+	// The API wraps the answer in "result" and may return downloadInfo as
+	// a single object OR an array; parse raw and normalize below.
+	Result struct {
+		DownloadInfo json.RawMessage `json:"downloadInfo"`
+	} `json:"result"`
+	DownloadInfoFlat json.RawMessage `json:"downloadInfo"`
+	InvocationInfo   json.RawMessage `json:"invocationInfo"`
+
+	// Parsed and normalized entries (filled by fetchFileInfo).
+	Entries []fileInfoEntry `json:"-"`
+}
+
+// parseEntries normalizes downloadInfo (object or array) into a slice.
+func parseEntries(raw json.RawMessage) ([]fileInfoEntry, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	var entries []fileInfoEntry
+	if err := json.Unmarshal(raw, &entries); err == nil {
+		return entries, nil
+	}
+	var single fileInfoEntry
+	if err := json.Unmarshal(raw, &single); err != nil {
+		return nil, err
+	}
+	return []fileInfoEntry{single}, nil
 }
 
 // fileInfoSign mirrors get_file_info_sign from the reference library.
@@ -98,17 +124,32 @@ func (h *helper) fetchFileInfo(trackID, quality string) (*fileInfoResponse, erro
 	if err := json.NewDecoder(resp.Body).Decode(&fi); err != nil {
 		return nil, err
 	}
-	if len(fi.DownloadInfo) == 0 {
+	raw := fi.Result.DownloadInfo
+	if len(raw) == 0 {
+		raw = fi.DownloadInfoFlat
+	}
+	entries, err := parseEntries(raw)
+	if err != nil {
+		return nil, fmt.Errorf("get-file-info: %w", err)
+	}
+	if len(entries) == 0 {
 		return nil, fmt.Errorf("get-file-info: no download options")
 	}
+	// The API may send only `urls` (array) without `url` — the first one wins.
+	for i := range entries {
+		if entries[i].URL == "" && len(entries[i].URLs) > 0 {
+			entries[i].URL = entries[i].URLs[0]
+		}
+	}
+	fi.Entries = entries
 	return &fi, nil
 }
 
 // pickEntry chooses the best entry: flac over mp3, raw over encraw.
 func pickEntry(fi *fileInfoResponse) *fileInfoEntry {
 	best := -1
-	for i := range fi.DownloadInfo {
-		e := &fi.DownloadInfo[i]
+	for i := range fi.Entries {
+		e := &fi.Entries[i]
 		score := 0
 		if e.Codec == "flac" {
 			score = 100
@@ -124,8 +165,8 @@ func pickEntry(fi *fileInfoResponse) *fileInfoEntry {
 			best = score
 		}
 	}
-	for i := range fi.DownloadInfo {
-		e := &fi.DownloadInfo[i]
+	for i := range fi.Entries {
+		e := &fi.Entries[i]
 		score := 0
 		if e.Codec == "flac" {
 			score = 100
@@ -141,7 +182,7 @@ func pickEntry(fi *fileInfoResponse) *fileInfoEntry {
 			return e
 		}
 	}
-	return &fi.DownloadInfo[0]
+	return &fi.Entries[0]
 }
 
 // streamSource is the abstraction the audio proxy serves: seekable bytes.

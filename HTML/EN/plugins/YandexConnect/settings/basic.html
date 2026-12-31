@@ -8,16 +8,16 @@
 [% WRAPPER settingGroup title="PLUGIN_YANDEXCONNECT" desc="" %]
 
 	[% WRAPPER setting title="PLUGIN_YANDEXCONNECT_ENABLED" desc="" %]
-		<input type="checkbox" name="enabled" id="enabled" value="1" [% IF prefs.enabled %]checked="checked"[% END %]>
-		<label for="enabled">[% "PLUGIN_YANDEXCONNECT_ENABLED" | string %]</label>
+		<input type="checkbox" name="pref_enabled" id="pref_enabled" value="1" [% IF prefs.enabled %]checked="checked"[% END %]>
+		<label for="pref_enabled">[% "PLUGIN_YANDEXCONNECT_ENABLED" | string %]</label>
 	[% END %]
 
 	[% WRAPPER setting title="PLUGIN_YANDEXCONNECT_DEVICE_NAME" desc="" %]
-		<input type="text" class="stdedit" name="device_name" value="[% prefs.device_name | html %]" size="30">
+		<input type="text" class="stdedit" name="pref_device_name" value="[% prefs.device_name | html %]" size="30">
 	[% END %]
 
 	[% WRAPPER setting title="PLUGIN_YANDEXCONNECT_QUALITY" desc="" %]
-		<select class="stdedit" name="quality" id="quality">
+		<select class="stdedit" name="pref_quality" id="pref_quality">
 			<option value="prefer_lossless" [% IF prefs.quality == 'prefer_lossless' %]selected[% END %]>[% "PLUGIN_YANDEXCONNECT_QUALITY_PREFER_LOSSLESS" | string %]</option>
 			<option value="lossless_only" [% IF prefs.quality == 'lossless_only' %]selected[% END %]>[% "PLUGIN_YANDEXCONNECT_QUALITY_LOSSLESS_ONLY" | string %]</option>
 			<option value="auto" [% IF prefs.quality == 'auto' %]selected[% END %]>[% "PLUGIN_YANDEXCONNECT_QUALITY_AUTO" | string %]</option>
@@ -25,7 +25,7 @@
 	[% END %]
 
 	[% WRAPPER setting title="Player" desc="" %]
-		<select class="stdedit" name="player" id="player">
+		<select class="stdedit" name="pref_player_id" id="pref_player_id">
 			<option value="">— [% "PLUGIN_YANDEXCONNECT_RELEASE" | string %] —</option>
 			[% FOREACH pl IN players %]
 			<option value="[% pl.id %]" [% IF selected_player == pl.id %]selected[% END %]>[% pl.name %]</option>

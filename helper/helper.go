@@ -47,6 +47,7 @@ func newHelper(stateDir, manifest string, throttle bool) *helper {
 	os.MkdirAll(stateDir, 0700)
 	h.http = &http.Client{Timeout: 15e9}
 	h.live = newLiveServer(h)
+	h.live.throttle = throttle
 	if manifest != "" {
 		fs, ferr := loadFixture(manifest)
 		if ferr != nil {
@@ -459,6 +460,7 @@ func (h *helper) cmdPrepare(req *request) {
 		Title      string `json:"title"`
 		Quality    string `json:"quality"`
 		PositionMS int64  `json:"position_ms"`
+		DurationMS int64  `json:"duration_ms"`
 	}
 	if json.Unmarshal(req.Data, &d) != nil {
 		h.sendResponse(req, false, nil, &ipcError{Code: "BAD_REQUEST"})
@@ -484,7 +486,7 @@ func (h *helper) cmdPrepare(req *request) {
 			h.sendResponse(req, false, nil, &ipcError{Code: "AUTH_REQUIRED", Detail: "no Yandex token"})
 			return
 		}
-		pl, handle, err := h.live.prepare(d.TrackID, d.Title)
+		pl, handle, err := h.live.prepare(d.TrackID, d.Title, d.DurationMS)
 		if err != nil {
 			h.sendResponse(req, false, nil, &ipcError{Code: "TRACK_RESOLVE_FAILED", Detail: err.Error()})
 			return
@@ -493,7 +495,7 @@ func (h *helper) cmdPrepare(req *request) {
 			"handle": handle, "codec": pl.codec, "title": pl.title,
 			"size": pl.size, "seekable": true, "track_id": d.TrackID,
 			// rate_hz/bits/channels are not advertised by file-info: UNKNOWN
-			"rate_hz": 0, "bits": 0, "channels": 0, "duration_ms": 0,
+			"rate_hz": 0, "bits": 0, "channels": 0, "duration_ms": d.DurationMS,
 		}, nil)
 		return
 	}

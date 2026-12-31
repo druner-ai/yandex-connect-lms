@@ -24,16 +24,20 @@ type preparedLive struct {
 	ctype     string
 	src       streamSource
 	size      int64
+	durationMS int64
 	createdAt time.Time
 }
 
 type liveServer struct {
 	mu      sync.Mutex
 	handles map[string]*preparedLive
-	http    *http.Server
-	port    int
 	events  func(op string, data map[string]any)
 	helper  *helper
+	port    int
+	http    *http.Server
+	// throttle: realtime diagnostic delivery (same switch as fixture mode) —
+	// rate-limit the body so the stream lasts its real duration.
+	throttle bool
 }
 
 func newLiveServer(h *helper) *liveServer {
@@ -66,7 +70,7 @@ func (ls *liveServer) addr() string {
 }
 
 // prepare resolves a track id to a streamable handle.
-func (ls *liveServer) prepare(trackID, title string) (*preparedLive, string, error) {
+func (ls *liveServer) prepare(trackID, title string, durationMS int64) (*preparedLive, string, error) {
 	fi, err := ls.helper.fetchFileInfo(trackID, "lossless")
 	if err != nil {
 		return nil, "", err
@@ -105,7 +109,7 @@ func (ls *liveServer) prepare(trackID, title string) (*preparedLive, string, err
 	handle := fmt.Sprintf("l%d-%s", os.Getpid(), shortID(trackID))
 	pl := &preparedLive{
 		trackID: trackID, title: title, codec: entry.Codec, ctype: ctype,
-		src: src, size: size, createdAt: time.Now(),
+		src: src, size: size, durationMS: durationMS, createdAt: time.Now(),
 	}
 	ls.handles[handle] = pl
 	return pl, handle, nil
@@ -230,7 +234,44 @@ func (ls *liveServer) serveHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 		},
 	}
-	io.CopyN(w, cr, end-start+1)
+	total := end - start + 1
+	// Realtime diagnostic delivery (same switch as fixture mode): rate-limit
+	// the body so the stream lasts its real duration — null-output test
+	// players would otherwise consume the whole track in a split second and
+	// the plugin's playback watcher never observes PLAYING.
+	if ls.throttle && pl.durationMS > 0 {
+		rate := float64(total) / (float64(pl.durationMS) / 1000.0)
+		if rate > 0 {
+			const chunk = 8192
+			buf := make([]byte, chunk)
+			remaining := total
+			for remaining > 0 {
+				n := int64(chunk)
+				if remaining < n {
+					n = remaining
+				}
+				rn, err := body.Read(buf[:n])
+				if rn > 0 {
+					w.Write(buf[:rn])
+					cr.sent += int64(rn)
+					if cr.sent-cr.lastEmit >= 65536 {
+						cr.onBytes(cr.sent)
+						cr.lastEmit = cr.sent
+					}
+					remaining -= int64(rn)
+				}
+				if err != nil || rn == 0 {
+					break
+				}
+				time.Sleep(time.Duration(float64(rn) / rate * float64(time.Second)))
+			}
+			ls.emit("stream_done", map[string]any{
+				"handle": handle, "item": pl.trackID, "bytes": cr.sent,
+			})
+			return
+		}
+	}
+	io.CopyN(w, cr, total)
 	ls.emit("stream_done", map[string]any{
 		"handle": handle, "item": pl.trackID, "bytes": cr.sent,
 	})

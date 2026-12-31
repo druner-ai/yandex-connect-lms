@@ -49,9 +49,19 @@ func main() {
 	h.deviceID = *deviceID
 	// IPC writer must be live before any event is emitted.
 	h.out = bufio.NewWriterSize(os.Stdout, 1<<16)
-	if h.fixture != nil {
+	// Advertise the ACTIVE audio origin's loopback port: the plugin builds
+	// stream URLs from this. Fixture mode serves fixtures; live mode serves
+	// the yc:// proxy. Without this event in live mode the plugin falls back
+	// to port 0 and every resolved stream URL is undialable.
+	switch {
+	case h.fixture != nil:
 		h.sendEvent("health", map[string]any{
 			"port":    h.fixture.port,
+			"address": "127.0.0.1",
+		})
+	case h.live != nil:
+		h.sendEvent("health", map[string]any{
+			"port":    h.live.port,
 			"address": "127.0.0.1",
 		})
 	}
