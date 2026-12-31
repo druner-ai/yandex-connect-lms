@@ -2,13 +2,24 @@ package Plugins::YandexConnect::Controller;
 
 # Single owner of the state machine and LMS commands (SPEC v2 §5).
 #
-# States: OFF, NEED_AUTH, CONNECTING, IDLE, PREPARING, PLAYING, PAUSED,
-#         RECOVERING, ERROR.
-# Flags cloud_active and owns_lms are distinct: the app may be connected
-# without us touching local playback, and vice versa.
+# Diagnostic events (P0-C): PREPARED, DISPATCHED, ENQUEUED, RESOLVED,
+# STREAM_OPENED, STREAMING, PLAYING, PAUSED, ENDED, FAILED.
 #
-# P0 scope: local fixture playback through yc:// (P0-C). Ynison wiring
-# (auth/connect/resync) activates in P1 — methods exist but are stubs.
+# Semantics (per owner's directives):
+#  - RESOLVED      logical URI -> physical stream URL (in getNextTrack)
+#  - STREAM_OPENED a real HTTP GET for the stream was confirmed by the
+#                  helper origin (HEAD and scanner probes never count)
+#  - STREAMING     actual audio bytes transferred (helper stream_progress)
+#  - PLAYING       LMS reports playing for OUR item AND playback
+#                  position advances between polls
+#  - PAUSED        LMS reports pause while our item is current
+#  - ENDED         natural EOF: was PLAYING/STREAMING, then player stopped
+#                  at/past the end of the item
+#  - FAILED        any terminal error (prepare, resolve, timeout)
+#
+# LMS is asynchronous: events are emitted as observed, never forced into
+# a hard sequence. Every event carries item, epoch, generation. "started"
+# is logged only on the PLAYING confirmation.
 
 use strict;
 use warnings;
@@ -34,9 +45,21 @@ my $cloudActive = 0;
 my $ownsLms     = 0;
 my $epoch       = 0;
 my $generation  = 0;
+my $initDone    = 0;
 
 # opaque_id -> prepared stream (resolved by the ProtocolHandler)
 my %opaque;
+
+# playback confirmation watch
+my $watchCurrent  = '';   # URL we expect to see playing
+my $watchItem     = '';   # handle of the prepared stream
+my $watchClientId = '';
+my $watchTries    = 0;
+my $watchLastPos  = -1;   # previous elapsed position (progress detection)
+my $watchProgress = 0;    # consecutive ticks with advancing position
+my $watchWasLive  = 0;    # reached PLAYING at least once (for ENDED)
+my $watchArmed    = 0;    # playback watch timer scheduled
+my $watchTicks    = 0;    # diag counter
 
 sub state        { return $state }
 sub cloud_active { return $cloudActive }
@@ -44,11 +67,131 @@ sub owns_lms     { return $ownsLms }
 
 sub set_state {
 	my ($new) = @_;
-	$log->info("controller state: $state -> $new") if $new ne $state;
-	$state = $new;
+	if ($new ne $state) {
+		$log->info(sprintf("[event] %s -> %s item=%s epoch=%d generation=%d",
+			$state, $new, $watchItem || '-', $epoch, $generation));
+		$state = $new;
+	}
+	# (Re)arm the playback confirmation watch whenever playback-related
+	# states are entered. Never rely on a single init-time timer.
+	if (!$watchArmed && $watchClientId &&
+		($state eq 'DISPATCHED' || $state eq 'ENQUEUED' ||
+		 $state eq 'STREAM_OPENED' || $state eq 'STREAMING' ||
+		 $state eq 'PLAYING' || $state eq 'PAUSED')) {
+		$watchArmed = 1;
+		Slim::Utils::Timers::setTimer(undef, Time::HiRes::time() + 0.4, \&_playbackWatch);
+	}
 }
 
-# ---- P0-C: play a fixture item through yc:// ---------------------------------
+sub init {
+	return if $initDone;
+	$initDone = 1;
+
+	# newsong: the playlist actually moved to our track -> ENQUEUED.
+	Slim::Control::Request::subscribe(sub {
+		my ($request) = @_;
+		return unless $state eq 'DISPATCHED' || $state eq 'PREPARED';
+		return unless $request->client() && $request->client()->id eq $watchClientId;
+		my $url = $request->getParam('_newSongUrl') || '';
+		return unless $url eq $watchCurrent;
+		set_state('ENQUEUED');
+	}, [['playlist'], ['newsong']]);
+
+	# pause / stop detection moved to _playbackWatch (player status is the
+	# only reliable source; request-string sniffing produced false PAUSED).
+	Slim::Control::Request::subscribe(sub {
+		my ($request) = @_;
+		return unless $request->client() && $request->client()->id eq $watchClientId;
+		my $cmd = $request->getRequestString() || '';
+		$log->info("[diag] playlist req: $cmd") if $cmd =~ /\b(pause|stop)\b/;
+	}, [['playlist'], ['pause', 'stop']]);
+
+	# Confirm actual playback: poll player state briefly.
+	Slim::Utils::Timers::setTimer(undef, Time::HiRes::time() + 0.5, \&_playbackWatch);
+}
+
+sub _playbackWatch {
+	my ($obj) = @_;
+	$watchArmed = 0;
+	my $active = $state eq 'ENQUEUED' || $state eq 'STREAM_OPENED'
+		|| $state eq 'STREAMING' || $state eq 'PLAYING' || $state eq 'PAUSED';
+	return unless $active && $watchClientId;
+
+	my $client = Slim::Player::Client::getClient($watchClientId);
+	if (!$client) {
+		set_state('FAILED');
+		$watchClientId = '';
+		return;
+	}
+
+	my $player = eval { $client->master() };
+	if (!$player) {
+		set_state('FAILED');
+		$watchClientId = '';
+		return;
+	}
+	my $elapsed = eval { Slim::Player::Source::songTime($client) };
+	$elapsed = -1 unless defined $elapsed && $elapsed =~ /^\d+(\.\d+)?$/;
+
+	my $durationSec = 0;
+	for my $op (values %opaque) {
+		if ($op->{handle} && $op->{handle} eq $watchItem) {
+			$durationSec = ($op->{duration_ms} || 0) / 1000;
+			last;
+		}
+	}
+
+	my $playing = $client->isPlaying() ? 1 : 0;
+	my $paused  = $client->isPaused()  ? 1 : 0;
+	$log->info(sprintf("[diag] watch state=%s playing=%s paused=%s elapsed=%s last=%s",
+		$state, $playing, $paused, $elapsed, $watchLastPos)) if $watchTicks++ % 6 == 0;
+
+	if ($paused) {
+		set_state('PAUSED') if $state ne 'PAUSED';
+		Slim::Utils::Timers::setTimer(undef, Time::HiRes::time() + 0.5, \&_playbackWatch);
+		return;
+	}
+
+	if ($playing) {
+		if ($elapsed >= 0 && $elapsed > $watchLastPos) {
+			if (++$watchProgress >= 2) {
+				if ($state ne 'PLAYING') {
+					set_state('PLAYING');
+					$watchWasLive = 1;
+					# "started" only here: LMS plays our item and moves.
+					$log->info("started item=$watchItem url=$watchCurrent " .
+						"client=" . $watchClientId . " epoch=$epoch generation=$generation");
+				}
+			}
+			$watchLastPos = $elapsed;
+		} elsif ($elapsed >= 0 && $elapsed == $watchLastPos) {
+			$watchProgress = 0;   # stalled (buffering?) — keep watching
+		}
+	} else {
+		# Not playing and not paused.
+		if ($watchWasLive && $durationSec > 0 && $watchLastPos >= 0
+			&& $watchLastPos >= $durationSec - 1.5) {
+			set_state('ENDED');
+			$watchClientId = '';
+			return;
+		} elsif ($watchWasLive) {
+			# Manual stop mid-track: legitimate user action, not a failure.
+			$log->info("playback stopped by user at " . ($watchLastPos || 0) . "s of $watchCurrent");
+			$watchClientId = '';
+			set_state('IDLE');
+			return;
+		} elsif (++$watchTries > 40) {
+			set_state('FAILED');
+			$log->error("playback never started for $watchCurrent");
+			$watchClientId = '';
+			return;
+		}
+	}
+
+	Slim::Utils::Timers::setTimer(undef, Time::HiRes::time() + 0.5, \&_playbackWatch);
+}
+
+# ---- P0-C: play a fixture item ---------------------------------------------------
 
 sub play_item {
 	my ($client, $item, $quality) = @_;
@@ -78,23 +221,100 @@ sub play_item {
 			return if $myEpoch != $epoch || $myGen != $generation;
 
 			if ($err) {
-				set_state('ERROR');
-				$log->error("prepare failed: " . ($err->{code} || '?'));
+				set_state('FAILED');
+				$log->error("prepare failed: " . ($err->{code} || '?') .
+					" item=$item epoch=$myEpoch generation=$myGen");
 				Plugins::YandexConnect::QueueGuard::restore($client);
 				return;
 			}
 
 			my $opaque = _new_opaque($res);
 			$ownsLms = 1;
+			$watchItem = $res->{handle} || '';
 
-			# Start playback via the local player. PLAYING is confirmed by
-			# LMS state, not by sending the command (SPEC).
-			$client->execute(['playlist', 'play', "yc://play/$opaque"]);
-			set_state('PLAYING');
-			$log->info("started yc://play/$opaque on " . $client->id);
+			my $transport = $prefs->get('transport_mode') || 'custom_protocol';
+			my $playUrl = $transport eq 'direct_http'
+				? $opaque{$opaque}->{stream_url}
+				: "yc://play/$opaque";
+
+			set_state('PREPARED');
+			$log->info("prepared handle=" . $res->{handle} .
+				" codec=" . ($res->{codec} || '?') .
+				" rate=" . ($res->{rate_hz} || '?') .
+				" bits=" . (defined $res->{bits} ? $res->{bits} : '?') .
+				" transport=$transport epoch=$myEpoch generation=$myGen");
+
+			# Dispatch playback via the local player. Nothing further is
+			# claimed here: ENQUEUED/PLAYING come from LMS events/status.
+			$watchCurrent  = $playUrl;
+			$watchClientId = $client->id;
+			$watchTries    = 0;
+			$watchLastPos  = -1;
+			$watchProgress = 0;
+			$watchWasLive  = 0;
+			my $ok = eval { $client->execute(['playlist', 'play', $playUrl]); 1 };
+			if (!$ok || $@) {
+				set_state('FAILED');
+				$log->error("dispatch failed: $@");
+				return;
+			}
+			set_state('DISPATCHED');
 		});
 
 	return { ok => 1, state => 'PREPARING' };
+}
+
+# Called by ProtocolHandler::getNextTrack after a successful resolve:
+# the logical URI is now bound to a physical stream URL.
+sub on_resolved {
+	my ($url, $streamUrl) = @_;
+	if ($watchCurrent && $url eq $watchCurrent) {
+		$log->info("[event] RESOLVED item=$watchItem uri=$url -> $streamUrl epoch=$epoch generation=$generation");
+	}
+}
+
+# Called by ProtocolHandler when LMS asks for the actual stream (the
+# queue was reached and getNextTrack ran): the stream open is about to
+# be requested. The definitive STREAM_OPENED comes from the helper
+# origin on the actual HTTP GET.
+sub on_stream_requested {
+	my ($url) = @_;
+	if (($state eq 'DISPATCHED' || $state eq 'ENQUEUED') && $watchCurrent && $url eq $watchCurrent) {
+		$log->info("[event] STREAM_REQUESTED item=$watchItem uri=$url epoch=$epoch generation=$generation");
+	}
+}
+
+# Stream lifecycle events from the helper audio origin (via Supervisor).
+# stream_opened: real HTTP GET confirmed (HEAD never emits these).
+# stream_progress: audio bytes actually transferred.
+sub on_stream_event {
+	my ($msg) = @_;
+	my $d = $msg->{data} || {};
+	my $handle = $d->{handle} || '';
+	my $op = $msg->{op};
+
+	# Correlate by handle: only events for our prepared stream count.
+	my $mine = 0;
+	for my $entry (values %opaque) {
+		$mine = 1 if $entry->{handle} && $entry->{handle} eq $handle;
+	}
+	return unless $mine;
+
+	if ($op eq 'stream_opened') {
+		set_state('STREAM_OPENED');
+		$log->info("[event] STREAM_OPENED item=$watchItem handle=$handle " .
+			"bytes=" . ($d->{size} // '?') . " range=" . ($d->{range_start} // 0) .
+			"-" . ($d->{range_end} // '?') . " epoch=$epoch generation=$generation");
+	} elsif ($op eq 'stream_progress') {
+		if ($state ne 'PLAYING' && $state ne 'PAUSED') {
+			set_state('STREAMING');
+		}
+		$log->info("[event] STREAMING item=$watchItem handle=$handle bytes=" .
+			($d->{bytes} // '?') . " epoch=$epoch generation=$generation");
+	} elsif ($op eq 'stream_done') {
+		$log->info("[event] STREAM_DONE item=$watchItem handle=$handle bytes=" .
+			($d->{bytes} // '?') . " epoch=$epoch generation=$generation");
+	}
 }
 
 sub _new_opaque {
@@ -105,15 +325,23 @@ sub _new_opaque {
 
 	my $addr = Plugins::YandexConnect::Supervisor::helper_addr();
 
+	# Proxy URL carries the actual codec suffix and an agreed MIME (SPEC v2).
+	my $suffix = (($res->{codec} || 'flac') eq 'mp3') ? 'mp3' : 'flac';
+	my $stream_url = "http://$addr/v1/audio/" . $res->{handle} . ".$suffix";
+
 	$opaque{$opaque} = {
-		stream_url    => "http://$addr/v1/audio/" . $res->{handle},
+		stream_url    => $stream_url,
 		codec         => $res->{codec} || 'flac',
 		content_type  => ($res->{codec} || '') eq 'mp3' ? 'audio/mpeg' : 'audio/flac',
 		rate_hz       => $res->{rate_hz},
 		bits          => $res->{bits},
 		channels      => $res->{channels},
 		duration_ms   => $res->{duration_ms},
+		size          => $res->{size},
 		handle        => $res->{handle},
+		title         => $res->{title},
+		artist        => $res->{artist},
+		album         => $res->{album},
 		created_at    => time(),
 	};
 
@@ -152,6 +380,7 @@ sub release {
 		Plugins::YandexConnect::QueueGuard::restore($client);
 	}
 	$ownsLms = 0;
+	$watchClientId = '';
 	set_state('IDLE');
 	$log->info("controller released playback");
 	return { ok => 1 };

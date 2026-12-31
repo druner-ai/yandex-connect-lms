@@ -13,4 +13,5 @@ EXPOSE 3483 3483/udp 9000 9090
 
 CMD ["/usr/bin/perl", "/opt/lyrionmusicserver-9.0.3/slimserver.pl", \
      "--cachedir", "/config/cache", "--prefsdir", "/config/prefs", \
-     "--logdir", "/config/logs", "--user", "lms", "--pidfile", "/config/lms.pid"]
+     "--logdir", "/config/logs", "--user", "lms", "--pidfile", "/config/lms.pid", \
+     "--streamaddr", "127.0.0.1"]

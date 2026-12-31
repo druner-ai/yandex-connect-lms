@@ -34,7 +34,7 @@ sub page {
 }
 
 sub prefs {
-	return ($prefs, qw(enabled device_name player_id quality));
+	return ($prefs, qw(enabled device_name player_id quality transport_mode fixture_realtime));
 }
 
 sub handler {
@@ -46,6 +46,13 @@ sub handler {
 		$prefs->set('enabled', $paramRef->{'enabled'} ? 1 : 0);
 		$prefs->set('device_name', $paramRef->{'device_name'} // 'Daphile Hi-Fi');
 		$prefs->set('quality', $paramRef->{'quality'} // 'prefer_lossless');
+		# Diagnostic-only switch: yc:// custom protocol vs direct helper HTTP URL.
+		if ($paramRef->{'pref_transport_mode'} &&
+				$paramRef->{'pref_transport_mode'} =~ /^(custom_protocol|direct_http)$/) {
+			$prefs->set('transport_mode', $paramRef->{'pref_transport_mode'});
+		}
+		# Diagnostic-only: realtime fixture delivery (playback tests).
+		$prefs->set('fixture_realtime', $paramRef->{'pref_fixture_realtime'} ? 1 : 0);
 	}
 
 	if ($paramRef->{'env_check'}) {
@@ -69,7 +76,11 @@ sub handler {
 	# P0-C stand button: play a fixture item through yc:// (test mode only).
 	if ($paramRef->{'play_fixture'}) {
 		my $item = $paramRef->{'fixture_item'} || 'q1';
-		my $player = Slim::Player::Client::getClient($prefs->get('player_id'));
+		my $playerId = $paramRef->{'player'} || $prefs->get('player_id');
+		if ($playerId && !$prefs->get('player_id')) {
+			$prefs->set('player_id', $playerId);
+		}
+		my $player = Slim::Player::Client::getClient($playerId);
 		my $res = $player
 			? Plugins::YandexConnect::Controller::play_item($player, $item)
 			: { ok => 0, code => 'DEVICE_OFFLINE', detail => 'player not configured' };
@@ -87,6 +98,8 @@ sub handler {
 	}
 	$paramRef->{'players'} = \@players;
 	$paramRef->{'selected_player'} = $prefs->get('player_id') || '';
+	$paramRef->{'transport_mode'} = $prefs->get('transport_mode') || 'custom_protocol';
+	$paramRef->{'fixture_realtime'} = $prefs->get('fixture_realtime') || 0;
 
 	$class->SUPER::handler($client, $paramRef, $callback);
 }

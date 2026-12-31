@@ -25,6 +25,7 @@ func main() {
 	showVersion := flag.Bool("version", false, "print version and exit")
 	stateDir := flag.String("state-dir", "", "persistent state directory")
 	fixtureManifest := flag.String("fixture-manifest", "", "path to fixture tracks manifest (test mode)")
+	fixtureThrottle := flag.Bool("fixture-throttle", false, "deliver fixture streams in realtime (diagnostic playback tests)")
 	flag.Parse()
 
 	if *showVersion {
@@ -41,7 +42,7 @@ func main() {
 		os.Exit(2)
 	}
 
-	h := newHelper(*stateDir, *fixtureManifest)
+	h := newHelper(*stateDir, *fixtureManifest, *fixtureThrottle)
 	// IPC writer must be live before any event is emitted.
 	h.out = bufio.NewWriterSize(os.Stdout, 1<<16)
 	if h.fixture != nil {
@@ -173,16 +174,6 @@ func (h *helper) sendResponse(req *request, ok bool, data any, err *ipcError) {
 	}
 	b, _ := json.Marshal(resp)
 	h.out.Write(b)
-	h.out.WriteByte('\n')
-	h.out.Flush()
-}
-
-func (h *helper) sendEvent(op string, data map[string]any) {
-	h.seq++
-	b, _ := json.Marshal(data)
-	ev := event{V: ProtoVersion, Kind: "event", Op: op, Seq: h.seq, Epoch: h.epoch, Data: b}
-	out, _ := json.Marshal(ev)
-	h.out.Write(out)
 	h.out.WriteByte('\n')
 	h.out.Flush()
 }

@@ -1,6 +1,12 @@
 package main
 
 // helper state, dispatch and command handlers.
+//
+// Mode semantics: --fixture-manifest enables FIXTURE mode explicitly.
+// If the fixture cannot be loaded the helper stays in fixture_error
+// mode and every provider-facing command answers with the classified
+// FIXTURE_* code — the live provider is NEVER contacted from fixture
+// mode. Without the flag the helper runs in live mode (P1 wiring).
 
 import (
 	"bufio"
@@ -22,19 +28,28 @@ type helper struct {
 	deviceID   string
 	quality    string
 
-	fixture *fixtureServer
+	fixture      *fixtureServer
+	fixtureErr   string // "" | FIXTURE_* code
+	fixtureError string // human detail for fixtureErr
 
 	connMode string // "fixture" | "" (not connected)
 }
 
-func newHelper(stateDir, manifest string) *helper {
+func newHelper(stateDir, manifest string, throttle bool) *helper {
 	h := &helper{stateDir: stateDir}
 	os.MkdirAll(stateDir, 0700)
 	if manifest != "" {
-		if fs, err := loadFixture(manifest); err == nil {
-			h.fixture = fs
+		fs, ferr := loadFixture(manifest)
+		if ferr != nil {
+			// Explicit fixture mode, no fallback: keep the diagnostic
+			// error for every subsequent provider-facing command.
+			h.fixtureErr = ferr.Code
+			h.fixtureError = ferr.Detail
+			fmt.Fprintf(os.Stderr, "fixture load failed: %s: %s\n", ferr.Code, ferr.Detail)
 		} else {
-			fmt.Fprintf(os.Stderr, "fixture load failed: %v\n", err)
+			h.fixture = fs
+			fs.throttle = throttle
+			fs.events = h.sendEvent // route stream events over IPC
 		}
 	}
 	return h
@@ -44,7 +59,25 @@ func (h *helper) mode() string {
 	if h.fixture != nil {
 		return "fixture"
 	}
+	if h.fixtureErr != "" {
+		return "fixture_error"
+	}
 	return "live"
+}
+
+// sendEvent is safe from any goroutine (HTTP handlers included).
+func (h *helper) sendEvent(op string, data map[string]any) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.seq++
+	b, _ := json.Marshal(data)
+	ev := event{V: ProtoVersion, Kind: "event", Op: op, Seq: h.seq, Epoch: h.epoch, Data: b}
+	out, _ := json.Marshal(ev)
+	if h.out != nil {
+		h.out.Write(out)
+		h.out.WriteByte('\n')
+		h.out.Flush()
+	}
 }
 
 func (h *helper) shutdown() {
@@ -53,6 +86,15 @@ func (h *helper) shutdown() {
 	if h.fixture != nil {
 		h.fixture.stop()
 	}
+}
+
+// fixtureModeError returns the classified error for provider commands
+// while fixture setup failed. Never touches the network.
+func (h *helper) fixtureModeError() *ipcError {
+	if h.fixtureErr != "" {
+		return &ipcError{Code: h.fixtureErr, Detail: h.fixtureError}
+	}
+	return nil
 }
 
 func (h *helper) dispatch(req *request) {
@@ -87,13 +129,20 @@ func (h *helper) dispatch(req *request) {
 }
 
 func (h *helper) cmdHello(req *request) {
-	h.sendResponse(req, true, map[string]any{
+	data := map[string]any{
 		"version":      Version,
 		"protocol":     ProtoVersion,
 		"name":         HelperName,
 		"mode":         h.mode(),
 		"capabilities": []string{"prepare", "cancel", "release", "resync", "report", "command", "auth", "ynison"},
-	}, nil)
+	}
+	if h.fixtureErr != "" {
+		data["fixture_error"] = map[string]any{
+			"code":   h.fixtureErr,
+			"detail": h.fixtureError,
+		}
+	}
+	h.sendResponse(req, true, data, nil)
 }
 
 func (h *helper) cmdConfigure(req *request) {
@@ -121,6 +170,10 @@ func (h *helper) cmdConfigure(req *request) {
 }
 
 func (h *helper) cmdAuth(req *request) {
+	if req.Op != "auth.status" && h.fixtureErr != "" {
+		h.sendResponse(req, false, nil, h.fixtureModeError())
+		return
+	}
 	h.mu.Lock()
 	mode := h.mode()
 	h.mu.Unlock()
@@ -128,6 +181,8 @@ func (h *helper) cmdAuth(req *request) {
 	case "auth.status":
 		if mode == "fixture" {
 			h.sendResponse(req, true, map[string]any{"state": "fixture", "account": "test-fixture"}, nil)
+		} else if mode == "fixture_error" {
+			h.sendResponse(req, true, map[string]any{"state": "fixture_error", "error": h.fixtureModeError()}, nil)
 		} else {
 			h.sendResponse(req, true, map[string]any{"state": "none"}, nil)
 		}
@@ -145,6 +200,11 @@ func (h *helper) cmdAuth(req *request) {
 
 func (h *helper) cmdConnect(req *request) {
 	h.mu.Lock()
+	if h.fixtureErr != "" {
+		h.mu.Unlock()
+		h.sendResponse(req, false, nil, h.fixtureModeError())
+		return
+	}
 	if h.fixture != nil {
 		h.connMode = "fixture"
 	} else {
@@ -167,18 +227,23 @@ func (h *helper) cmdResync(req *request) {
 
 func (h *helper) emitSnapshot() {
 	h.mu.Lock()
-	defer h.mu.Unlock()
-	if h.fixture == nil || len(h.fixture.queue) == 0 {
+	fs := h.fixture
+	pos := 0
+	if fs != nil && len(fs.queue) > 0 {
+		pos = fs.pos
+	}
+	h.mu.Unlock()
+	if fs == nil || len(fs.queue) == 0 {
 		h.sendEvent("snapshot", map[string]any{
 			"active": false, "item": nil, "revision": nil,
 		})
 		return
 	}
-	cur := h.fixture.queue[h.fixture.pos]
+	cur := fs.queue[pos]
 	h.sendEvent("snapshot", map[string]any{
 		"active": true, "paused": false,
 		"item": cur.ID, "track": cur.ID,
-		"position_ms": 0, "revision": h.fixture.rev,
+		"position_ms": 0, "revision": fs.rev,
 	})
 }
 
@@ -193,27 +258,37 @@ func (h *helper) cmdPrepare(req *request) {
 		return
 	}
 	h.mu.Lock()
+	if h.fixtureErr != "" {
+		err := h.fixtureModeError()
+		h.mu.Unlock()
+		h.sendResponse(req, false, nil, err)
+		return
+	}
 	if h.fixture == nil {
 		h.mu.Unlock()
-		h.sendResponse(req, false, nil, &ipcError{Code: "FORMAT_UNAVAILABLE", Detail: "no fixture manifest"})
+		h.sendResponse(req, false, nil, &ipcError{Code: "PROVIDER_NOT_IMPLEMENTED", Detail: "live provider lands in P1; no fixture manifest supplied"})
 		return
 	}
 	tr, found := h.fixture.find(d.Item)
 	if !found {
 		h.mu.Unlock()
-		h.sendResponse(req, false, nil, &ipcError{Code: "FORMAT_UNAVAILABLE", Detail: "unknown item " + d.Item})
+		h.sendResponse(req, false, nil, &ipcError{Code: "FIXTURE_FORMAT_INVALID", Detail: "unknown fixture item " + d.Item})
 		return
 	}
 	handle, err := h.fixture.prepare(tr)
 	h.mu.Unlock()
 	if err != nil {
-		h.sendResponse(req, false, nil, &ipcError{Code: "FORMAT_UNAVAILABLE", Detail: err.Error()})
+		h.sendResponse(req, false, nil, &ipcError{Code: "FIXTURE_FORMAT_INVALID", Detail: err.Error()})
 		return
+	}
+	var size int64
+	if st, err := os.Stat(tr.Path); err == nil {
+		size = st.Size()
 	}
 	h.sendResponse(req, true, map[string]any{
 		"handle": handle, "codec": tr.Codec, "rate_hz": tr.RateHz,
 		"bits": tr.Bits, "channels": tr.Channels, "duration_ms": tr.DurationMS,
-		"seekable": true,
+		"size": size, "seekable": true,
 	}, nil)
 }
 

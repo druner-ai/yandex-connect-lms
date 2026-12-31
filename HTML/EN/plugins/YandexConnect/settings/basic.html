@@ -33,6 +33,17 @@
 		</select>
 	[% END %]
 
+	[% WRAPPER setting title="Transport mode (diagnostic)" desc="" %]
+		<select class="stdedit" name="pref_transport_mode" id="pref_transport_mode">
+			<option value="custom_protocol" [% IF transport_mode == 'custom_protocol' %]selected[% END %]>yc:// custom protocol</option>
+			<option value="direct_http" [% IF transport_mode == 'direct_http' %]selected[% END %]>direct HTTP (loopback, diagnostic)</option>
+		</select>
+	[% END %]
+
+	[% WRAPPER setting title="Fixture realtime delivery (diagnostic)" desc="" %]
+		<input type="checkbox" class="stdedit" name="pref_fixture_realtime" id="pref_fixture_realtime" value="1" [% IF fixture_realtime %]checked[% END %] />
+	[% END %]
+
 	[% IF helper_status.match('fixture|running') %]
 	[% WRAPPER setting title="P0-C test" desc="" %]
 		<select class="stdedit" name="fixture_item" id="fixture_item">

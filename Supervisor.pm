@@ -11,6 +11,16 @@ package Plugins::YandexConnect::Supervisor;
 #  - no global process search by name: we track our own PID;
 #  - the child exits on EOF of its stdin (we close it on stop).
 #
+# IPC robustness (P0-C): both directions are fully buffered and
+# non-blocking.
+#   read : sysread -> $readBuf -> split on "\n" -> JSON lines. Partial
+#          NDJSON, multiple messages per read and messages split across
+#          reads are all handled; EAGAIN is a normal retry condition,
+#          EOF flushes the remainder.
+#   write: syswrite on a non-blocking pipe; short/EAGAIN writes go to
+#          $writeBuf drained by a timer. The LMS event loop can never
+#          block on a full helper pipe (HELPER_UNRESPONSIVE after 1MB).
+#
 # Eventing: Slim::Utils::Timers (EV-based) only. The Scheduler's
 # add_task proved unreliable in the 9.0.3 tarball on this test bed,
 # so all polling/timeouts go through Timers (ADR-002).
@@ -26,14 +36,15 @@ use Slim::Utils::Timers;
 use File::Spec::Functions qw(catdir catfile);
 use IO::Handle;
 use JSON::XS ();
-use POSIX qw(:sys_wait_h _exit);
+use POSIX qw(:sys_wait_h _exit EAGAIN EWOULDBLOCK);
 use Time::HiRes qw(time);
 
 use vars qw($helperPath $helperPID $helperIN $helperOUT $pending $requestSeq
 	$prefs $log $version $status $crashTimes $epoch $helperPort $pluginDir
-	$readerArmed $reapArmed);
+	$readerArmed $reapArmed $writerArmed $readBuf $writeBuf $writeDropped);
 
 my $PROTO_VERSION = 1;
+my $MAX_WRITE_BUF = 1_048_576;   # 1 MiB pending outbound -> helper unresponsive
 
 sub start {
 	my ($prefsRef, $logRef, $pluginDirRef) = @_;
@@ -44,6 +55,9 @@ sub start {
 	$requestSeq ||= 0;
 	$epoch ||= 0;
 	$crashTimes ||= [];
+	$readBuf = '' unless defined $readBuf;
+	$writeBuf = '' unless defined $writeBuf;
+	$writeDropped = 0;
 	$version = undef;
 	$status = 'stopped';
 	$pluginDir = $pluginDirRef || '';
@@ -87,6 +101,9 @@ sub _spawn {
 	my $manifest = $dir ? catfile($dir, 'fixtures', 'manifest.json') : '';
 	my @args = ('--state-dir', $stateDir);
 	push @args, ('--fixture-manifest', $manifest) if $manifest && -f $manifest;
+	# Diagnostic only: realtime fixture delivery for playback tests.
+	my $throttle = eval { Slim::Utils::Prefs::preferences('plugin.yandexconnect')->get('fixture_realtime') } || 0;
+	push @args, '--fixture-throttle' if $throttle;
 
 	pipe(my $toChild, $helperIN) or die "pipe to helper: $!";
 	pipe($helperOUT, my $fromChild) or die "pipe from helper: $!";
@@ -114,7 +131,14 @@ sub _spawn {
 	close($toChild);
 	close($fromChild);   # parent must not hold the child's write end
 
+	# Both pipes non-blocking: the LMS event loop must never stall on IPC.
+	$helperOUT->blocking(0);
+	$helperIN->blocking(0);
+
+	$readBuf = '';
+	$writeBuf = '';
 	$readerArmed = 0;
+	$writerArmed = 0;
 	$reapArmed   = 0;
 	_armReader($helperOUT);
 	_armReaper();
@@ -135,7 +159,13 @@ sub _spawn {
 			return;
 		}
 		$status = 'running';
-		$log->info("helper hello ok version=$version mode=" . ($res->{mode} || '?'));
+		my $mode = $res->{mode} || '?';
+		if ($mode eq 'fixture_error') {
+			my $fe = $res->{fixture_error} || {};
+			$status = 'fixture_error: ' . ($fe->{code} || 'unknown');
+			$log->error("helper fixture error: " . ($fe->{code} || '?') . " — " . ($fe->{detail} || ''));
+		}
+		$log->info("helper hello ok version=$version mode=$mode");
 	});
 }
 
@@ -146,6 +176,12 @@ sub _armReader {
 	return if $readerArmed || !$helperPID;
 	$readerArmed = 1;
 	Slim::Utils::Timers::setTimer(undef, time() + 0.1, \&_readerTick, $fh);
+}
+
+sub _armWriter {
+	return if $writerArmed || !$helperPID;
+	$writerArmed = 1;
+	Slim::Utils::Timers::setTimer(undef, time() + 0.05, \&_writerTick);
 }
 
 sub _armReaper {
@@ -160,9 +196,30 @@ sub _readerTick {
 
 	return unless $helperPID;
 	if ($fh) {
-		my $line;
-		while (defined($line = <$fh>)) {
-			$line =~ s/\r?\n$//;
+		my $chunk;
+		while (1) {
+			my $n = sysread($fh, $chunk, 65536);
+			if (!defined $n) {
+				# EAGAIN/EWOULDBLOCK: no data right now, try next tick.
+				# Any other error on the pipe: treat as stream failure.
+				if ($! != EAGAIN && $! != EWOULDBLOCK) {
+					$log->warn("helper pipe read error: $!");
+				}
+				last;
+			}
+			if ($n == 0) {
+				# EOF: helper closed stdout (crash or clean exit).
+				if (length $readBuf) {
+					$log->warn("helper pipe EOF with partial data: " . substr($readBuf, 0, 64));
+				}
+				$readBuf = '';
+				last;
+			}
+			$readBuf .= $chunk;
+		}
+		# Drain complete lines; keep the partial tail buffered.
+		while ($readBuf =~ s/\A([^\n]*)\n//) {
+			my $line = $1;
 			next if $line eq '';
 			$log->warn("[diag] helper said: " . substr($line, 0, 80));
 			_handleLine($line);
@@ -171,15 +228,48 @@ sub _readerTick {
 	_armReader($fh) if $helperPID;
 }
 
+sub _writerTick {
+	my ($obj) = @_;
+	$writerArmed = 0;
+	return unless $helperPID && $helperIN;
+	_flushWriteBuf();
+	_armWriter() if length $writeBuf;
+}
+
+sub _flushWriteBuf {
+	return 1 unless length $writeBuf;
+	while (length $writeBuf) {
+		my $n = syswrite($helperIN, $writeBuf);
+		if (!defined $n) {
+			if ($! == EAGAIN || $! == EWOULDBLOCK) {
+				# Pipe full: keep the remainder buffered, never block.
+				return 0;
+			}
+			$log->warn("helper pipe write error: $! (dropping " . length($writeBuf) . " bytes)");
+			$writeBuf = '';
+			$writeDropped = 1;
+			return 0;
+		}
+		substr($writeBuf, 0, $n, '');
+	}
+	return 1;
+}
+
 sub _reapTick {
 	my ($obj) = @_;
 	$reapArmed = 0;
 
 	return unless $helperPID;
-	my $kid = waitpid($helperPID, WNOHANG);
-	if ($kid > 0) {
-		my $exit = $? >> 8;
-		$log->warn("helper exited pid=$helperPID exit=$exit");
+
+	# AnyEvent (loaded by the LMS core) installs a global SIGCHLD handler
+	# that reaps EVERY child: waitpid on our own dead helper can return
+	# ECHILD. Detect death as: reaped here, OR the PID is gone entirely.
+	my $kid   = eval { waitpid($helperPID, WNOHANG) };
+	my $alive = kill(0, $helperPID);
+
+	if (($kid || 0) > 0 || !$alive) {
+		my $exit = ($kid || 0) > 0 ? ($? >> 8) : undef;
+		$log->warn("helper exited pid=$helperPID exit=" . (defined $exit ? $exit : 'unknown (reaped by LMS core)'));
 		$helperPID = undef;
 		$status = 'stopped (helper exited)';
 
@@ -241,6 +331,7 @@ sub stop {
 
 	$helperPID = undef;
 	$readerArmed = 0;
+	$writerArmed = 0;
 	$reapArmed   = 0;
 	$status = 'stopped';
 }
@@ -272,6 +363,10 @@ sub _event {
 		$log->info("helper event ready: " . ($msg->{data}->{version} || '?'));
 	} elsif ($op eq 'health') {
 		$helperPort = $msg->{data}->{port} if $msg->{data}->{port};
+	} elsif ($op eq 'stream_opened' || $op eq 'stream_progress' || $op eq 'stream_done') {
+		# Audio-proxy stream lifecycle from the helper HTTP origin.
+		Plugins::YandexConnect::Controller::on_stream_event($msg)
+			if defined &Plugins::YandexConnect::Controller::on_stream_event;
 	} elsif ($op eq 'snapshot' || $op eq 'connection' || $op eq 'auth_changed' || $op eq 'stream_error' || $op eq 'format') {
 		# Forward provider events to the controller (P1+).
 		Plugins::YandexConnect::Controller::on_helper_event($msg) if defined &Plugins::YandexConnect::Controller::on_helper_event;
@@ -305,10 +400,22 @@ sub _rpc {
 		data => $data,
 	};
 	my $line = JSON::XS->new->utf8->encode($req) . "\n";
-	{
-		local $SIG{'PIPE'} = 'IGNORE';
-		syswrite($helperIN, $line);   # unbuffered, immediate
+	$writeBuf .= $line;
+
+	# Overflow guard: a helper that never reads stdin must not grow LMS
+	# memory or stall the loop — drop the request with a clear code.
+	if (length($writeBuf) > $MAX_WRITE_BUF) {
+		my $cb2 = delete $pending->{$id};
+		$writeBuf = '';
+		$writeDropped = 1;
+		$log->error("helper not reading stdin: dropping op=$op (HELPER_UNRESPONSIVE)");
+		$cb2->(undef, { code => 'HELPER_UNRESPONSIVE', detail => "op=$op" });
+		return;
 	}
+
+	# Try to flush immediately; the timer drains whatever is left.
+	my $flushed = _flushWriteBuf();
+	_armWriter() unless $flushed;
 
 	# Local RPC timeout (defaults from SPEC: hello 5s, others 3s).
 	my $timeout = $op eq 'hello' ? 5 : 3;
@@ -358,6 +465,8 @@ sub env_check {
 	} else {
 		push @lines, "helper processes: none tracked";
 	}
+	push @lines, "ipc write buffer: " . length($writeBuf || '') . " bytes";
+	push @lines, "ipc write drops: " . ($writeDropped ? 'YES' : 'no');
 
 	return join("\n", @lines);
 }

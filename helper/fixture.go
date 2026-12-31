@@ -3,6 +3,11 @@ package main
 // Fixture origin server (P0-C): serves local test files over HTTP on
 // 127.0.0.1 only, GET/HEAD with Range support. No arbitrary URLs —
 // only tracks from the manifest, only while prepared.
+//
+// Fixture mode is EXPLICIT: --fixture-manifest enables it; any problem
+// with the manifest or the audio files yields a classified diagnostic
+// error (FIXTURE_*). There is no automatic fallback to the live
+// provider, and the live provider is never contacted in fixture mode.
 
 import (
 	"encoding/json"
@@ -11,9 +16,11 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 )
 
 type fixtureTrack struct {
@@ -33,14 +40,24 @@ type fixtureManifest struct {
 	Queue []fixtureTrack `json:"queue"`
 }
 
+// fixtureError carries a classified diagnostic code (FIXTURE_*).
+type fixtureError struct {
+	Code   string
+	Detail string
+}
+
+func (e *fixtureError) Error() string { return e.Code + ": " + e.Detail }
+
 type fixtureServer struct {
-	mu      sync.Mutex
-	rev     string
-	queue   []fixtureTrack
-	pos     int
-	handles map[string]*preparedTrack
-	http    *http.Server
-	port    int
+	mu       sync.Mutex
+	rev      string
+	queue    []fixtureTrack
+	pos      int
+	handles  map[string]*preparedTrack
+	http     *http.Server
+	port     int
+	throttle bool // realtime delivery (diagnostic): rate-limit body to track duration
+	events   func(op string, data map[string]any) // helper event sink (set after load)
 }
 
 type preparedTrack struct {
@@ -48,21 +65,57 @@ type preparedTrack struct {
 	path  string
 }
 
-func loadFixture(manifestPath string) (*fixtureServer, error) {
+// resolveFixturePath: relative paths are resolved against the manifest
+// directory, never against the process working directory.
+func resolveFixturePath(manifestPath, trackPath string) string {
+	if filepath.IsAbs(trackPath) {
+		return trackPath
+	}
+	return filepath.Join(filepath.Dir(manifestPath), trackPath)
+}
+
+func loadFixture(manifestPath string) (*fixtureServer, *fixtureError) {
 	b, err := os.ReadFile(manifestPath)
 	if err != nil {
-		return nil, fmt.Errorf("read manifest: %w", err)
+		return nil, &fixtureError{Code: "FIXTURE_MANIFEST_NOT_FOUND",
+			Detail: fmt.Sprintf("manifest not readable: %s: %v", manifestPath, err)}
 	}
 	var m fixtureManifest
 	if err := json.Unmarshal(b, &m); err != nil {
-		return nil, fmt.Errorf("parse manifest: %w", err)
+		return nil, &fixtureError{Code: "FIXTURE_MANIFEST_INVALID",
+			Detail: fmt.Sprintf("manifest JSON invalid: %v", err)}
 	}
 	if len(m.Queue) == 0 {
-		return nil, fmt.Errorf("manifest queue is empty")
+		return nil, &fixtureError{Code: "FIXTURE_MANIFEST_INVALID",
+			Detail: "manifest queue is empty"}
 	}
+	seen := map[string]bool{}
 	for _, t := range m.Queue {
-		if st, err := os.Stat(t.Path); err != nil || st.IsDir() {
-			return nil, fmt.Errorf("track %s: path not readable: %s", t.ID, t.Path)
+		if t.ID == "" {
+			return nil, &fixtureError{Code: "FIXTURE_MANIFEST_INVALID",
+				Detail: "track with empty id"}
+		}
+		if seen[t.ID] {
+			return nil, &fixtureError{Code: "FIXTURE_MANIFEST_INVALID",
+				Detail: "duplicate track id " + t.ID}
+		}
+		seen[t.ID] = true
+		if t.Codec != "flac" && t.Codec != "mp3" {
+			return nil, &fixtureError{Code: "FIXTURE_FORMAT_INVALID",
+				Detail: fmt.Sprintf("track %s: unsupported codec %q", t.ID, t.Codec)}
+		}
+		if t.RateHz <= 0 || t.Channels <= 0 || t.DurationMS <= 0 {
+			return nil, &fixtureError{Code: "FIXTURE_FORMAT_INVALID",
+				Detail: fmt.Sprintf("track %s: rate_hz/channels/duration_ms must be positive", t.ID)}
+		}
+		if t.Codec == "flac" && t.Bits <= 0 {
+			return nil, &fixtureError{Code: "FIXTURE_FORMAT_INVALID",
+				Detail: fmt.Sprintf("track %s: flac requires bits > 0", t.ID)}
+		}
+		p := resolveFixturePath(manifestPath, t.Path)
+		if st, err := os.Stat(p); err != nil || st.IsDir() {
+			return nil, &fixtureError{Code: "FIXTURE_AUDIO_NOT_FOUND",
+				Detail: fmt.Sprintf("track %s: audio not readable: %s", t.ID, p)}
 		}
 	}
 	fs := &fixtureServer{
@@ -70,9 +123,14 @@ func loadFixture(manifestPath string) (*fixtureServer, error) {
 		queue:   m.Queue,
 		handles: map[string]*preparedTrack{},
 	}
+	// Store resolved absolute paths so serving never depends on cwd.
+	for i := range fs.queue {
+		fs.queue[i].Path = resolveFixturePath(manifestPath, fs.queue[i].Path)
+	}
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
-		return nil, fmt.Errorf("listen: %w", err)
+		return nil, &fixtureError{Code: "FIXTURE_FORMAT_INVALID",
+			Detail: fmt.Sprintf("cannot start fixture HTTP listener: %v", err)}
 	}
 	fs.port = ln.Addr().(*net.TCPAddr).Port
 	fs.http = &http.Server{Handler: http.HandlerFunc(fs.serveHTTP)}
@@ -133,12 +191,42 @@ func contentType(codec string) string {
 	}
 }
 
+func (fs *fixtureServer) emit(op string, data map[string]any) {
+	if fs.events != nil {
+		fs.events(op, data)
+	}
+}
+
+// countingReader reports progress to the helper event bus.
+type countingReader struct {
+	r        io.Reader
+	onBytes  func(int64)
+	sent     int64
+	lastEmit int64
+}
+
+func (c *countingReader) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	if n > 0 {
+		c.sent += int64(n)
+		if c.onBytes != nil && c.sent-c.lastEmit >= 65536 {
+			c.onBytes(c.sent)
+			c.lastEmit = c.sent
+		}
+	}
+	return n, err
+}
+
 func (fs *fixtureServer) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	if !strings.HasPrefix(r.URL.Path, "/v1/audio/") {
 		http.Error(w, "not found", http.StatusNotFound)
 		return
 	}
 	handle := strings.TrimPrefix(r.URL.Path, "/v1/audio/")
+	// URLs carry a format suffix (.flac/.mp3) for LMS format detection;
+	// the handle key is stored without it.
+	handle = strings.TrimSuffix(handle, ".flac")
+	handle = strings.TrimSuffix(handle, ".mp3")
 	pt, ok := fs.trackFor(handle)
 	if !ok {
 		http.Error(w, "not found", http.StatusNotFound)
@@ -156,39 +244,102 @@ func (fs *fixtureServer) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Accept-Ranges", "bytes")
 
 	if r.Method == http.MethodHead {
+		// HEAD is metadata only — never a playback confirmation.
 		w.Header().Set("Content-Length", strconv.FormatInt(size, 10))
 		w.WriteHeader(http.StatusOK)
 		return
 	}
 
 	rangeHdr := r.Header.Get("Range")
-	if rangeHdr == "" {
-		w.Header().Set("Content-Length", strconv.FormatInt(size, 10))
-		w.WriteHeader(http.StatusOK)
-		io.CopyN(w, f, size)
-		return
-	}
-
-	// "bytes=start-end" (single range only — LMS/players use one range).
 	var start, end int64 = 0, size - 1
-	if _, err := fmt.Sscanf(rangeHdr, "bytes=%d-%d", &start, &end); err != nil {
-		if _, err2 := fmt.Sscanf(rangeHdr, "bytes=%d-", &start); err2 != nil {
-			http.Error(w, "unsatisfiable", http.StatusRequestedRangeNotSatisfiable)
+	status := http.StatusOK
+	if rangeHdr != "" {
+		if _, err := fmt.Sscanf(rangeHdr, "bytes=%d-%d", &start, &end); err != nil {
+			if _, err2 := fmt.Sscanf(rangeHdr, "bytes=%d-", &start); err2 != nil {
+				http.Error(w, "unsatisfiable", http.StatusRequestedRangeNotSatisfiable)
+				return
+			}
+			end = size - 1
+		}
+		if start >= size || start < 0 || end < start {
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes */%d", size))
+			http.Error(w, "range not satisfiable", http.StatusRequestedRangeNotSatisfiable)
 			return
 		}
-		end = size - 1
-	}
-	if start >= size || start < 0 || end < start {
-		w.Header().Set("Content-Range", fmt.Sprintf("bytes */%d", size))
-		http.Error(w, "range not satisfiable", http.StatusRequestedRangeNotSatisfiable)
-		return
-	}
-	if end >= size {
-		end = size - 1
+		if end >= size {
+			end = size - 1
+		}
+		status = http.StatusPartialContent
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, size))
+		f.Seek(start, io.SeekStart)
 	}
 	w.Header().Set("Content-Length", strconv.FormatInt(end-start+1, 10))
-	w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, size))
-	w.WriteHeader(http.StatusPartialContent)
-	f.Seek(start, io.SeekStart)
-	io.CopyN(w, f, end-start+1)
+	w.WriteHeader(status)
+
+	// A GET request confirms the stream was requested; the first byte
+	// confirms actual data transfer. These map to STREAM_OPENED /
+	// STREAMING events on the LMS side. HEAD and scanner probes never
+	// emit them (no GET -> no event).
+	if status == http.StatusPartialContent {
+		fs.emit("stream_opened", map[string]any{
+			"handle": handle, "item": pt.track.ID,
+			"range_start": start, "range_end": end, "size": size,
+		})
+	} else {
+		fs.emit("stream_opened", map[string]any{
+			"handle": handle, "item": pt.track.ID,
+			"range_start": int64(0), "range_end": size - 1, "size": size,
+		})
+	}
+	cr := &countingReader{
+		r: f,
+		onBytes: func(sent int64) {
+			// emit streaming progress at coarse milestones
+			if sent >= 4096 && sent%4096 < 8192 {
+				fs.emit("stream_progress", map[string]any{
+					"handle": handle, "item": pt.track.ID, "bytes": sent,
+				})
+			}
+		},
+	}
+	// Realtime diagnostic delivery: limit the body rate so the stream
+	// lasts its real duration (test-bed players with null output would
+	// otherwise "play" a 20s fixture in a split second). Headers are
+	// always sent immediately; only the body is throttled.
+	if fs.throttle && pt.track.DurationMS > 0 {
+		rate := float64(end-start+1) / (float64(pt.track.DurationMS) / 1000.0)
+		if rate > 0 {
+			const chunk = 8192
+			buf := make([]byte, chunk)
+			remaining := end - start + 1
+			for remaining > 0 {
+				n := int64(chunk)
+				if remaining < n {
+					n = remaining
+				}
+				rn, err := f.Read(buf[:n])
+				if rn > 0 {
+					w.Write(buf[:rn])
+					cr.sent += int64(rn)
+					if cr.sent-cr.lastEmit >= 65536 {
+						cr.onBytes(cr.sent)
+						cr.lastEmit = cr.sent
+					}
+					remaining -= int64(rn)
+				}
+				if err != nil || rn == 0 {
+					break
+				}
+				time.Sleep(time.Duration(float64(rn) / rate * float64(time.Second)))
+			}
+			fs.emit("stream_done", map[string]any{
+				"handle": handle, "item": pt.track.ID, "bytes": cr.sent,
+			})
+			return
+		}
+	}
+	io.CopyN(w, cr, end-start+1)
+	fs.emit("stream_done", map[string]any{
+		"handle": handle, "item": pt.track.ID, "bytes": cr.sent,
+	})
 }
