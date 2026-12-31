@@ -104,36 +104,31 @@ sub handler {
 	};
 
 	if ($paramRef->{'auth_begin'}) {
-		Plugins::YandexConnect::Supervisor::rpc('auth.begin', {}, sub {
-			my ($res, $err) = @_;
-			if ($err) {
-				$paramRef->{'auth_message'} = 'error: ' . ($err->{detail} || $err->{code});
-			} else {
-				$paramRef->{'auth_message'} = sprintf('Введите код %s на %s, затем нажмите «Проверить».',
-					$res->{user_code}, $res->{verification_url});
-				$paramRef->{'auth_pending'} = 1;
-			}
-			$finish->();
-		});
-		return;
+		# Synchronous: the helper answers in ~1s; an async deferred render
+		# cannot work on LMS 9 settings pages (see Supervisor::rpc_wait).
+		my ($res, $err) = Plugins::YandexConnect::Supervisor::rpc_wait('auth.begin', {}, 6);
+		if ($err) {
+			$paramRef->{'auth_message'} = 'error: ' . ($err->{detail} || $err->{code});
+		} else {
+			$paramRef->{'auth_message'} = sprintf('Введите код %s на %s, затем нажмите «Проверить».',
+				$res->{user_code}, $res->{verification_url});
+			$paramRef->{'auth_pending'} = 1;
+		}
+		# fall through to the synchronous render at the bottom
 	}
 
 	if ($paramRef->{'auth_poll'}) {
-		Plugins::YandexConnect::Supervisor::rpc('auth.poll', {}, sub {
-			my ($res, $err) = @_;
-			if ($err) {
-				my $d = $err->{detail} || '';
-				$paramRef->{'auth_message'} = 'Пока не подтверждено. Введите код и нажмите «Проверить» снова.'
-					if $d =~ /authorization_pending|slow_down/;
-				$paramRef->{'auth_message'} ||= 'error: ' . ($d || $err->{code});
-				$paramRef->{'auth_pending'} = 1;
-			} else {
-				$paramRef->{'auth_message'} = 'Вход выполнен. Ynison подключается.';
-				$paramRef->{'auth_pending'} = 0;
-			}
-			$finish->();
-		});
-		return;
+		my ($res, $err) = Plugins::YandexConnect::Supervisor::rpc_wait('auth.poll', {}, 6);
+		if ($err) {
+			my $d = $err->{detail} || '';
+			$paramRef->{'auth_message'} = 'Пока не подтверждено. Введите код и нажмите «Проверить» снова.'
+				if $d =~ /authorization_pending|slow_down/;
+			$paramRef->{'auth_message'} ||= 'error: ' . ($d || $err->{code});
+			$paramRef->{'auth_pending'} = 1;
+		} else {
+			$paramRef->{'auth_message'} = 'Вход выполнен. Ynison подключается.';
+			$paramRef->{'auth_pending'} = 0;
+		}
 	}
 
 	# Data for the template.

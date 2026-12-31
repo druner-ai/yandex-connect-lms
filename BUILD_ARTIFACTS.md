@@ -74,3 +74,9 @@ SHA-1 релизного ZIP 0.0.14 (для repo.xml): ce6b0ea87470fe5720afd8549
 |---|---|
 | YandexConnect-0.0.15.zip | c42fbd42b551a288e402361f865d351c986857aadc83283b05a2f4bc11d420d4 |
 SHA-1 релизного ZIP 0.0.15 (для repo.xml): ba4ef100721947c891bea3a1869ce61b8c692ffc
+
+## 0.0.16 (31.12.2026) — OAuth sign-in works (sync rpc_wait)
+| Артефакт | SHA-256 |
+|---|---|
+| YandexConnect-0.0.16.zip | 706c1d43478324c170065ba56becc422ad7271b32ffca9005e6f05cd26a212fc |
+SHA-1 релизного ZIP 0.0.16 (для repo.xml): b3c41a174c6858c9989056a61f96e8c29219fbe9

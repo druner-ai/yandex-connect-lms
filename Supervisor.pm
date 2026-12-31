@@ -429,6 +429,75 @@ sub _rpc {
 
 # ---- public accessors ------------------------------------------------------
 
+# Bounded SYNCHRONOUS rpc for settings-page actions (auth.begin/auth.poll).
+# The helper answers these in well under a second; the wait parks the LMS
+# event loop for at most $timeout. A deferred async render does NOT work on
+# LMS 9 settings pages: Slim::Web::Settings::handler RETURNS the rendered
+# body, the dispatcher sends it after the handler returns — a callback that
+# renders later (from a timer) writes into the void and the HTTP request
+# hangs forever. env_check already blocks synchronously (helper --self-test),
+# so a bounded wait here is consistent with the existing page behavior.
+sub rpc_wait {
+	my ($op, $data, $timeout) = @_;
+	$timeout ||= 5;
+	return (undef, { code => 'HELPER_NOT_RUNNING' }) unless $helperPID && $helperIN;
+
+	$requestSeq++;
+	my $id = 's' . $requestSeq;
+	my ($res, $err, $done);
+	$pending->{$id} = sub {
+		($res, $err) = @_;
+		$done = 1;
+	};
+
+	my $req = {
+		v => $PROTO_VERSION,
+		kind => 'request',
+		id => $id,
+		op => $op,
+		epoch => $epoch,
+		generation => 0,
+		data => $data,
+	};
+	my $line = JSON::XS->new->utf8->encode($req) . "\n";
+	$writeBuf .= $line;
+
+	if (length($writeBuf) > $MAX_WRITE_BUF) {
+		delete $pending->{$id};
+		$writeBuf = '';
+		$writeDropped = 1;
+		$log->error("helper not reading stdin: dropping op=$op (HELPER_UNRESPONSIVE)");
+		return (undef, { code => 'HELPER_UNRESPONSIVE', detail => "op=$op" });
+	}
+	my $flushed = _flushWriteBuf();
+	_armWriter() unless $flushed;
+
+	# Park the loop and drain the helper pipe directly. _readerTick cannot
+	# run concurrently (the event loop is blocked), so the two never race
+	# on $readBuf; the armed reader simply resumes afterwards.
+	my $deadline = time() + $timeout;
+	while (!$done && time() < $deadline && $helperPID) {
+		my $chunk;
+		while (1) {
+			my $n = sysread($helperOUT, $chunk, 65536);
+			last unless defined $n && $n > 0;
+			$readBuf .= $chunk;
+		}
+		while ($readBuf =~ s/\A([^\n]*)\n//) {
+			my $l = $1;
+			next if $l eq '';
+			$log->warn("[diag] helper said: " . substr($l, 0, 80));
+			_handleLine($l);
+		}
+		last if $done;
+		select(undef, undef, undef, 0.05);
+	}
+
+	return $done
+		? ($res, $err)
+		: (undef, { code => 'NETWORK_TIMEOUT', detail => "op=$op" });
+}
+
 sub helper_version {
 	return $version || 'not running';
 }
