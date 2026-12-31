@@ -92,3 +92,9 @@ SHA-1 релизного ZIP 0.0.17 (для repo.xml): 98e698c071abcfbd9d4322c98
 |---|---|
 | YandexConnect-0.0.18.zip | 23d7fa8a0e630583d2fa5468bd63ae1485b8e4bd747884a31ebf0261565c3d15 |
 SHA-1 релизного ZIP 0.0.18 (для repo.xml): a483272579f6422195fcee240f16526db842d4ee
+
+## 0.0.19 (31.12.2026) — report gating (duration=0)
+| Артефакт | SHA-256 |
+|---|---|
+| YandexConnect-0.0.19.zip | 142e34d042d3fe7968815d6b299f3a7704a3bacfa8d5ee9e15eeb204d8678633 |
+SHA-1 релизного ZIP 0.0.19 (для repo.xml): 4a49669e8481389099cd4ff532206e962a535600

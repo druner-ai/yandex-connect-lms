@@ -569,12 +569,20 @@ sub _bound_client {
 
 # _report_to_ynison pushes confirmed local playback states back to the
 # server so the official app shows correct progress/pause.
+# The server REJECTS (grpc 3, http 400) any state where progress_ms >
+# duration_ms — including progress > 0 with duration_ms = 0, which we
+# produced when the item wasn't bound yet. Such a report kills the whole
+# session ("Playing progress = N can't be greater than duration = 0").
 sub _report_to_ynison {
 	my ($paused, $progressMs, $durationMs) = @_;
+	my $dur = int($durationMs || 0);
+	my $prog = int($progressMs || 0);
+	return if $dur <= 0;                    # no duration -> cannot report safely
+	$prog = $dur if $prog > $dur;           # clamp: never exceed the duration
 	Plugins::YandexConnect::Supervisor::rpc('ynison.report',
 		{ paused => $paused ? 1 : 0,
-		  progress_ms => int($progressMs || 0),
-		  duration_ms => int($durationMs || 0) },
+		  progress_ms => $prog,
+		  duration_ms => $dur },
 		sub {});
 }
 
