@@ -1,6 +1,2 @@
-Plugins/
-packaging/stage/
+testing/strace.log
 packaging/*.zip
-helper/yandex-connect
-testing/lms-state/
-testing/lyrionmusicserver-9.0.3.tgz
