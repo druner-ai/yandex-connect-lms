@@ -98,3 +98,10 @@ SHA-1 релизного ZIP 0.0.18 (для repo.xml): a483272579f6422195fcee240
 |---|---|
 | YandexConnect-0.0.19.zip | 142e34d042d3fe7968815d6b299f3a7704a3bacfa8d5ee9e15eeb204d8678633 |
 SHA-1 релизного ZIP 0.0.19 (для repo.xml): 4a49669e8481389099cd4ff532206e962a535600
+
+## 0.0.20 (31.12.2026) — playback handoff fixes
+| Артефакт | SHA-256 |
+|---|---|
+| YandexConnect-0.0.20.zip | 8d2eeccc3b13d9644336d9827ad4a08cb4d94e7085157486f36167061556e0f2 |
+SHA-1 релизного ZIP 0.0.20 (для repo.xml): b1badb1df30637e82966f905d171cada81570770
+Фиксы: плейлист-изоляция (clear перед dispatch), уважение paused при передаче, стоп+release при уходе приложения.

@@ -269,7 +269,14 @@ sub play_item {
 			$watchLastPos  = -1;
 			$watchProgress = 0;
 			$watchWasLive  = 0;
-			my $ok = eval { $client->execute(['playlist', 'play', $playUrl]); 1 };
+			my $ok = eval {
+				# Isolate the queue: the old playlist must not survive our
+				# item, otherwise LMS auto-advances into foreign tracks
+				# (e.g. leftover Qobuz entries) when our track ends.
+				$client->execute(['playlist', 'clear']);
+				$client->execute(['playlist', 'play', $playUrl]);
+				1
+			};
 			if (!$ok || $@) {
 				set_state('FAILED');
 				$log->error("dispatch failed: $@");
@@ -392,6 +399,7 @@ sub release {
 		Plugins::YandexConnect::Supervisor::rpc('cancel', { handle => $opaque{$op}->{handle} }, sub {});
 		delete $opaque{$op};
 	}
+	$ynisonItem = '';   # the handle is gone; allow a fresh fire later
 
 	if ($ownsLms && $client) {
 		Plugins::YandexConnect::QueueGuard::restore($client);
@@ -488,11 +496,23 @@ sub _apply_ynison_state {
 		return;
 	}
 
-	return unless $ynisonActive;   # another device is playing: never touch LMS
+	# The session moved away from our device. If we are still driving the
+	# player, stop our item — stale playback must not outlive the handoff
+	# (the owner sees "the Daphile plays something else" otherwise).
+	if (!$ynisonActive) {
+		if ($ownsLms && $client && $state ne 'IDLE') {
+			$log->info("ynison: device no longer active -> local stop");
+			$client->execute(['stop']);
+			release($client);
+		}
+		return;
+	}
 
 	# Fire on a new playable, or on any frame when the last one never
 	# actually started (e.g. the frame arrived while no player was bound).
-	if ($playableId && ($playableId ne $ynisonPlayable || ($ynisonItem eq '' && $state ne 'PLAYING' && $state ne 'STREAMING'))) {
+	# Never fire on a paused state: the app handed us a paused track, we
+	# must wait for the explicit play (paused=0) before starting.
+	if (!$ynisonPaused && $playableId && ($playableId ne $ynisonPlayable || ($ynisonItem eq '' && $state ne 'PLAYING' && $state ne 'STREAMING'))) {
 		# The server points at a different track (or a first one).
 		$ynisonPlayable = $playableId;
 		return if $state eq 'PREPARING' || $state eq 'DISPATCHED';
