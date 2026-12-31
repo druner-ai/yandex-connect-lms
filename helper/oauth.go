@@ -122,6 +122,32 @@ func (h *helper) cmdAuthPoll(req *request) {
 	h.sendResponse(req, true, map[string]any{"state": "authorized"}, nil)
 }
 
+// fetchAccountLogin asks the Yandex Music API which account the token
+// belongs to. Returns the login, or "" on any failure.
+func (h *helper) fetchAccountLogin(token string) string {
+	reqh, err := http.NewRequest(http.MethodGet, "https://api.music.yandex.net/account/status", nil)
+	if err != nil {
+		return ""
+	}
+	reqh.Header.Set("Authorization", "OAuth "+token)
+	reqh.Header.Set("X-Yandex-Music-Client", desktopClientUA)
+	r, err := h.http.Do(reqh)
+	if err != nil {
+		return ""
+	}
+	defer r.Body.Close()
+	var st struct {
+		Account struct {
+			Login string `json:"login"`
+			Uid   int64  `json:"uid"`
+		} `json:"account"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&st); err != nil {
+		return ""
+	}
+	return st.Account.Login
+}
+
 // armYnison (re)creates the Ynison client with the given token.
 func (h *helper) armYnison(tok *oauthTokenResponse) {
 	h.mu.Lock()
@@ -135,6 +161,14 @@ func (h *helper) armYnison(tok *oauthTokenResponse) {
 		deviceID = h.deriveDeviceID(tok)
 	}
 	h.ynison = newYnisonClient(deviceID, title, tok.AccessToken)
+
+	// Best-effort: report which account this token belongs to. Never
+	// blocks or fails the connection — diagnostics only.
+	go func() {
+		if login := h.fetchAccountLogin(tok.AccessToken); login != "" {
+			h.sendEvent("account_info", map[string]any{"login": login})
+		}
+	}()
 	h.ynison.onState = h.onYnisonState
 	h.ynison.onError = func(msg string) {
 		h.sendEvent("ynison_error", map[string]any{"detail": msg})

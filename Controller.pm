@@ -450,6 +450,11 @@ sub on_helper_event {
 	} elsif ($op eq 'connection') {
 		$cloudActive = $msg->{data}->{connected} ? 1 : 0;
 		set_state($cloudActive ? 'CONNECTING' : 'IDLE');
+	} elsif ($op eq 'account_info') {
+		# Which Yandex account the token belongs to (login only, no
+		# tokens). Priceless when "the app plays a different account".
+		my $login = $msg->{data}->{login} || '?';
+		$log->info("yandex account: $login");
 	} elsif ($op eq 'stream_error') {
 		set_state('ERROR');
 	} elsif ($op eq 'auth_changed') {
