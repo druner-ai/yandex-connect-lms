@@ -1,3 +1,6 @@
 testing/strace.log
 packaging/*.zip
 testing/lms-state/
+Plugins/
+helper/yandex-connect
+packaging/stage/
