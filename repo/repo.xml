@@ -7,12 +7,12 @@
     <plugin name="YandexConnect" creator="Andrei Tochenyi" email="druner@gmail.com"
             link="https://github.com/druner-ai/yandex-connect-lms"
             minTarget="9.0" maxTarget="*"
-            sha="92cda0ef037e463f81b77875f088ba8fbb60350f"
-            url="https://github.com/druner-ai/yandex-connect-lms/releases/download/v0.0.13/YandexConnect-0.0.12.zip"
-            version="0.0.13">
+            sha="ce6b0ea87470fe5720afd85498b43b59d8a68943"
+            url="https://github.com/druner-ai/yandex-connect-lms/releases/download/v0.0.14/YandexConnect-0.0.14.zip"
+            version="0.0.14">
       <title lang="EN">Yandex Music Connect (Ynison)</title>
       <desc lang="EN">Control your Squeezebox from the official Yandex Music app via Ynison. Lossless FLAC streaming (encraw decryption on the fly). Requires a Yandex Plus subscription.</desc>
-      <changes lang="EN">0.0.13: Ynison state client (player device), Yandex ID device-flow sign-in, live lossless audio proxy.</changes>
+      <changes lang="EN">0.0.14: first real track end-to-end — get-file-info parsing (downloadInfo object under result, urls array), live-mode origin port advertised, realtime diagnostic delivery for live streams.</changes>
     </plugin>
   </plugins>
 </extensions>

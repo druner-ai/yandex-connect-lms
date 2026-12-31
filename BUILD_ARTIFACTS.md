@@ -61,3 +61,10 @@ SHA-1 релизного ZIP для repo.xml: `c1423e851f1836a046c9135032962eb26
 | YandexConnect-0.0.13.zip | ce8b09e442925d47d978f7a25c8c45cac1d9ea1059857d4e51c29bb87a25609e |
 | YandexConnect-0.0.13-diagnostic.zip | 675f0e0f866753b31bca090508240125c84d4180a35b655205cdb98fa90deca2 |
 SHA-1 релизного ZIP 0.0.13: 24b6cbad765f4829f0271125cd455d18aa277cfa
+
+## 0.0.14 (31.12.2026) — live playback end-to-end
+| Артефакт | SHA-256 |
+|---|---|
+| YandexConnect-0.0.14.zip | 0b66f910b3a0ae048af0ec6d97a5880129636e56dfe7948519a025a5bacff45e |
+| YandexConnect-0.0.14-diagnostic.zip | d869f816db617b81f7837863229155da8d0a4dfe5f5a80408e4bc03e1bb62621 |
+SHA-1 релизного ZIP 0.0.14 (для repo.xml): ce6b0ea87470fe5720afd85498b43b59d8a68943
