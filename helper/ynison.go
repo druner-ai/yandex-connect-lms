@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"strconv"
 	"sync"
 	"time"
 
@@ -78,6 +79,24 @@ type ynisonServerError struct {
 	ErrorCode  string `json:"error_code"`
 	BackoffMS  int    `json:"backoff_ms"`
 	GoAwaySec  int    `json:"go_away_seconds"`
+	// Wire format carries these NESTED under details with snake_case keys,
+	// e.g. {"details":{"ynison-error-code":"400090001","ynison-go-away-for-seconds":"3600"}}.
+	Details *struct {
+		YnisonErrorCode  string `json:"ynison-error-code"`
+		GoAwayForSeconds string `json:"ynison-go-away-for-seconds"`
+		BackoffMillis    string `json:"ynison-backoff-millis"`
+	} `json:"details"`
+}
+
+// goAwaySeconds returns the server-requested backoff in seconds, checking
+// both the nested wire format and the legacy flat fields.
+func (e *ynisonServerError) goAwaySeconds() int {
+	if e.Details != nil && e.Details.GoAwayForSeconds != "" {
+		if n, err := strconv.Atoi(e.Details.GoAwayForSeconds); err == nil && n > 0 {
+			return n
+		}
+	}
+	return e.GoAwaySec
 }
 
 type ynisonPlayerState struct {
@@ -269,6 +288,9 @@ type ynisonClient struct {
 	state      *ynisonStateFrame
 	onState    func(*ynisonStateFrame) // set by the helper
 	onError    func(string)
+	// goAway is the server-requested quiet period (400090001 etc.); the
+	// reconnect loop must honor it instead of hammering the frontends.
+	goAway time.Duration
 }
 
 func newYnisonClient(deviceID, title, token string) *ynisonClient {
@@ -391,7 +413,13 @@ func (c *ynisonClient) run() error {
 			return nil
 		default:
 		}
-		_ = conn.SetReadDeadline(time.Now().Add(2 * time.Minute))
+		// NOTE: no read deadline here. The server sends frames only on
+		// state changes and stays silent while idle; it does NOT answer
+		// RFC6455 pings, so a hard deadline (previously 2 minutes) killed
+		// every healthy idle connection with "i/o timeout" and made the
+		// helper reconnect-thrash (which in turn got the device banned with
+		// 400090001 go-away). Dead peers are detected by TCP keepalive and
+		// the server's own close when our keepalive pings stop.
 		_, frame, err := conn.ReadMessage()
 		if err != nil {
 			return err
@@ -402,8 +430,16 @@ func (c *ynisonClient) run() error {
 			continue
 		}
 		if st.Error != nil {
-			c.emitError(fmt.Sprintf("server error %s (grpc %d, http %d)",
-				st.Error.Message, st.Error.GRPCCode, st.Error.HTTPCode))
+			if sec := st.Error.goAwaySeconds(); sec > 0 {
+				c.mu.Lock()
+				c.goAway = time.Duration(sec) * time.Second
+				c.mu.Unlock()
+				c.emitError(fmt.Sprintf("server error %s (grpc %d, http %d) — go away for %ds",
+					st.Error.Message, st.Error.GRPCCode, st.Error.HTTPCode, sec))
+			} else {
+				c.emitError(fmt.Sprintf("server error %s (grpc %d, http %d)",
+					st.Error.Message, st.Error.GRPCCode, st.Error.HTTPCode))
+			}
 			continue
 		}
 		c.mu.Lock()

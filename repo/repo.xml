@@ -7,12 +7,12 @@
     <plugin name="YandexConnect" creator="Andrei Tochenyi" email="druner@gmail.com"
             link="https://github.com/druner-ai/yandex-connect-lms"
             minTarget="9.0" maxTarget="*"
-            sha="b3c41a174c6858c9989056a61f96e8c29219fbe9"
-            url="https://github.com/druner-ai/yandex-connect-lms/releases/download/v0.0.16/YandexConnect-0.0.16.zip"
-            version="0.0.16">
+            sha="98e698c071abcfbd9d4322c98c0819e439a73649"
+            url="https://github.com/druner-ai/yandex-connect-lms/releases/download/v0.0.17/YandexConnect-0.0.17.zip"
+            version="0.0.17">
       <title lang="EN">Yandex Music Connect (Ynison)</title>
       <desc lang="EN">Control your Squeezebox from the official Yandex Music app via Ynison. Lossless FLAC streaming (encraw decryption on the fly). Requires a Yandex Plus subscription.</desc>
-      <changes lang="EN">0.0.16: OAuth sign-in fixed — synchronous rpc_wait on settings pages (async deferred render hangs the HTTP request on LMS 9); 0.0.15: bounded HTTP timeouts.</changes>
+      <changes lang="EN">0.0.17: stable Ynison session — no hard read deadline (server stays silent while idle and ignores WS pings), honor 400090001 go-away backoff; 0.0.16: OAuth sign-in fixed.</changes>
     </plugin>
   </plugins>
 </extensions>

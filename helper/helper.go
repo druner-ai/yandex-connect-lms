@@ -269,7 +269,9 @@ func (h *helper) cmdConnect(req *request) {
 	h.sendResponse(req, true, map[string]any{"connected": true, "mode": "ynison"}, nil)
 }
 
-// ynisonLoop keeps the Ynison state connection alive with backoff.
+// ynisonLoop keeps the Ynison state connection alive with backoff. A
+// server-requested go-away (400090001 ban) overrides the backoff: hammering
+// the frontends while banned only extends the ban.
 func (h *helper) ynisonLoop(yn *ynisonClient) {
 	backoff := time.Second
 	for {
@@ -278,10 +280,17 @@ func (h *helper) ynisonLoop(yn *ynisonClient) {
 			return // clean stop
 		}
 		h.sendEvent("ynison_connection_lost", map[string]any{"detail": err.Error()})
+		wait := backoff
+		yn.mu.Lock()
+		if yn.goAway > wait {
+			wait = yn.goAway
+		}
+		yn.goAway = 0
+		yn.mu.Unlock()
 		select {
 		case <-yn.stopCh:
 			return
-		case <-time.After(backoff):
+		case <-time.After(wait):
 		}
 		if backoff < 30*time.Second {
 			backoff *= 2

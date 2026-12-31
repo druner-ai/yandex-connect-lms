@@ -80,3 +80,9 @@ SHA-1 релизного ZIP 0.0.15 (для repo.xml): ba4ef100721947c891bea3a18
 |---|---|
 | YandexConnect-0.0.16.zip | 706c1d43478324c170065ba56becc422ad7271b32ffca9005e6f05cd26a212fc |
 SHA-1 релизного ZIP 0.0.16 (для repo.xml): b3c41a174c6858c9989056a61f96e8c29219fbe9
+
+## 0.0.17 (31.12.2026) — stable Ynison session
+| Артефакт | SHA-256 |
+|---|---|
+| YandexConnect-0.0.17.zip | adff4902ec9e8b1c602436918b2548984e7818704b8b21c722cda6070309b883 |
+SHA-1 релизного ZIP 0.0.17 (для repo.xml): 98e698c071abcfbd9d4322c98c0819e439a73649
