@@ -7,12 +7,12 @@
     <plugin name="YandexConnect" creator="Andrei Tochenyi" email="druner@gmail.com"
             link="https://github.com/druner-ai/yandex-connect-lms"
             minTarget="9.0" maxTarget="*"
-            sha="6ea7e8285e6eb3511a1c2e43d7a0025ccd13d38d"
-            url="https://github.com/druner-ai/yandex-connect-lms/releases/download/v0.0.22/YandexConnect-0.0.22.zip"
-            version="0.0.22">
+            sha="564d9db2e63521b43fd7fb8eeb16b1499466550d"
+            url="https://github.com/druner-ai/yandex-connect-lms/releases/download/v0.0.23/YandexConnect-0.0.23.zip"
+            version="0.0.23">
       <title lang="EN">Yandex Music Connect (Ynison)</title>
       <desc lang="EN">Control your Squeezebox from the official Yandex Music app via Ynison. Lossless FLAC streaming (encraw decryption on the fly). Requires a Yandex Plus subscription.</desc>
-      <changes lang="EN">0.0.22: logs which Yandex account the OAuth token belongs to (login only, diagnostics); 0.0.21: paused handoff is confirmed to the server immediately (loads the track paused at the app's position) — the app abandons a silent device within ~1s; 0.0.20: playlist isolation, respect paused state, stop local playback when the app leaves; 0.0.19: never report progress without a duration; 0.0.18: keepalive pings unconditional; 0.0.17: stable Ynison session; 0.0.16: OAuth sign-in fixed.</changes>
+      <changes lang="EN">0.0.23: account lookup retried once and failures logged to the LMS log; 0.0.22: logs which Yandex account the OAuth token belongs to (login only, diagnostics); 0.0.21: paused handoff is confirmed to the server immediately (loads the track paused at the app's position) — the app abandons a silent device within ~1s; 0.0.20: playlist isolation, respect paused state, stop local playback when the app leaves; 0.0.19: never report progress without a duration; 0.0.18: keepalive pings unconditional; 0.0.17: stable Ynison session; 0.0.16: OAuth sign-in fixed.</changes>
     </plugin>
     <plugin name="QobuzConnect" creator="herr kaste (patched by Andrei Tochenyi)" email="druner@gmail.com"
             link="https://github.com/kaste/lms-plugin-qobuz-connect"

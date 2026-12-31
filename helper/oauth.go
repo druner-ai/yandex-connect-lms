@@ -17,6 +17,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"os"
@@ -133,16 +134,27 @@ func (h *helper) fetchAccountLogin(token string) string {
 	reqh.Header.Set("X-Yandex-Music-Client", desktopClientUA)
 	r, err := h.http.Do(reqh)
 	if err != nil {
+		fmt.Fprintf(os.Stderr, "account lookup http: %v\n", err)
 		return ""
 	}
 	defer r.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(r.Body, 1024))
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "account lookup read: %v\n", err)
+		return ""
+	}
+	if r.StatusCode != http.StatusOK {
+		fmt.Fprintf(os.Stderr, "account lookup status %d: %s\n", r.StatusCode, strings.TrimSpace(string(body)))
+		return ""
+	}
 	var st struct {
 		Account struct {
 			Login string `json:"login"`
 			Uid   int64  `json:"uid"`
 		} `json:"account"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&st); err != nil {
+	if err := json.Unmarshal(body, &st); err != nil {
+		fmt.Fprintf(os.Stderr, "account lookup decode: %v\n", err)
 		return ""
 	}
 	return st.Account.Login
@@ -165,8 +177,16 @@ func (h *helper) armYnison(tok *oauthTokenResponse) {
 	// Best-effort: report which account this token belongs to. Never
 	// blocks or fails the connection — diagnostics only.
 	go func() {
-		if login := h.fetchAccountLogin(tok.AccessToken); login != "" {
+		login := h.fetchAccountLogin(tok.AccessToken)
+		if login == "" {
+			// One retry after a short pause (transient network).
+			time.Sleep(2 * time.Second)
+			login = h.fetchAccountLogin(tok.AccessToken)
+		}
+		if login != "" {
 			h.sendEvent("account_info", map[string]any{"login": login})
+		} else {
+			fmt.Fprintf(os.Stderr, "account lookup failed (see above); diagnostics skipped\n")
 		}
 	}()
 	h.ynison.onState = h.onYnisonState

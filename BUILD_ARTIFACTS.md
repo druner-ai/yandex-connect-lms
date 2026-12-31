@@ -119,3 +119,10 @@ SHA-1 релизного ZIP 0.0.21 (для repo.xml): be8aeb4d9d8234cdf34f1541e
 | YandexConnect-0.0.22.zip | 8a5297026d156d2510ca2279bd2352a16ac36de73f96a0e9010fd1d3ae96b1f2 |
 SHA-1 релизного ZIP 0.0.22 (для repo.xml): 6ea7e8285e6eb3511a1c2e43d7a0025ccd13d38d
 Фикс: хелпер резолвит токен в логин аккаунта (api.music.yandex.net/account/status) и шлёт event account_info; плагин логирует "yandex account: <login>".
+
+## 0.0.23 (31.12.2026) — account diagnostics hardened
+| Артефакт | SHA-256 |
+|---|---|
+| YandexConnect-0.0.23.zip | (см. make package) |
+SHA-1 релизного ZIP 0.0.23 (для repo.xml): 564d9db2e63521b43fd7fb8eeb16b1499466550d
+Фикс: account lookup с ретраем (2с) и логированием всех ошибок в stderr→LMS log.
