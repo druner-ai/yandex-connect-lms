@@ -957,6 +957,14 @@ sub on_helper_event {
 			set_state('OFF') if $state eq 'NEED_AUTH';
 		}
 	} elsif ($op eq 'ynison_state') {
+		# A state frame proves the Ynison session is alive: the helper
+		# (0.0.25) no longer emits a separate "connection" event, so this
+		# is the ONLY source for the connected flag. Without it the
+		# readiness stays NOT_READY forever while music actually plays
+		# (observed on prod after the 0.0.25 deploy).
+		$ynisonConnected = 1;
+		set_state('IDLE') if $state eq 'NEED_AUTH';
+		_readiness();
 		# Transport-level duplicates happen (a lost HTTP response makes the
 		# test driver re-POST the same frame; the live server can replay a
 		# frame too). An IDENTICAL frame re-applied within 3s would

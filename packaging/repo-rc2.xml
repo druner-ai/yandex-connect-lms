@@ -1,0 +1,9 @@
+<?xml version='1.0' standalone='yes'?>
+<extensions>
+	<plugins>
+		<plugin name="YandexConnect" creator="Andrei Tochenyi" email="druner@gmail.com"
+			minTarget="8.0" maxTarget="*" version="0.0.25"
+			sha="ca358c8acca70d0bb0f1c0c8db8f8abeaddc4e54" url="https://hermes.tochenyi.ru/ycrepo-rc/YandexConnect-0.0.25.zip"
+			title="Yandex Connect" desc="Yandex Music Connect for LMS (Ynison, experimental)"/>
+	</plugins>
+</extensions>
