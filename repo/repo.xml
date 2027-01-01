@@ -7,12 +7,12 @@
     <plugin name="YandexConnect" creator="Andrei Tochenyi" email="druner@gmail.com"
             link="https://github.com/druner-ai/yandex-connect-lms"
             minTarget="9.0" maxTarget="*"
-            sha="11986a7c023007a1baf65e8929022b163851e388"
-            url="https://github.com/druner-ai/yandex-connect-lms/releases/download/v0.0.24/YandexConnect-0.0.24.zip"
-            version="0.0.24">
+            sha="9c65b6adc5ce348b58c72129bdc5eb9ae01a4ec5"
+            url="https://github.com/druner-ai/yandex-connect-lms/releases/download/v0.0.26/YandexConnect-0.0.26.zip"
+            version="0.0.26">
       <title lang="EN">Yandex Music Connect (Ynison)</title>
       <desc lang="EN">Control your Squeezebox from the official Yandex Music app via Ynison. Lossless FLAC streaming (encraw decryption on the fly). Requires a Yandex Plus subscription.</desc>
-      <changes lang="EN">0.0.24: account lookup decodes the full response body; 0.0.23: account lookup retried once and failures logged; 0.0.22: logs which Yandex account the OAuth token belongs to (login only, diagnostics); 0.0.21: paused handoff is confirmed to the server immediately; 0.0.20: playlist isolation, respect paused state, stop local playback when the app leaves; 0.0.19: never report progress without a duration; 0.0.18: keepalive pings unconditional; 0.0.17: stable Ynison session; 0.0.16: OAuth sign-in fixed.</changes>
+      <changes lang="EN">0.0.26: device identity fixed; paused handoff survives 60s+ without revoke; position restored via byte-range seek (no restart from 0); safe source switching (Qobuz/Yandex/local); queue restore without hidden playback; honest progress reporting. 0.0.25: device is READY only when a live Ynison session proves it; 0.0.24: account lookup decodes the full response body; 0.0.23: account lookup retried once and failures logged; 0.0.22: logs which Yandex account the OAuth token belongs to (login only, diagnostics); 0.0.21: paused handoff is confirmed to the server immediately; 0.0.20: playlist isolation, respect paused state, stop local playback when the app leaves.</changes>
     </plugin>
     <plugin name="QobuzConnect" creator="herr kaste (patched by Andrei Tochenyi)" email="druner@gmail.com"
             link="https://github.com/kaste/lms-plugin-qobuz-connect"
