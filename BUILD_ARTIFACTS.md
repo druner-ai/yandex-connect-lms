@@ -134,7 +134,7 @@ SHA-1 релизного ZIP 0.0.24 (для repo.xml): 11986a7c023007a1baf65e892
 ## 0.0.25 (01.01.2027) — Playback Ownership & State Synchronization
 | Артефакт | SHA-256 | SHA-1 |
 |---|---|---|
-| YandexConnect-0.0.25.zip (release) | f459857aaa0627f43eba284ff0e45f953a94fa7810ad4d77c2f1c31a51fa14b5 | d153c525d27a09806219d7e4f4057a6b982ed805 |
+| YandexConnect-0.0.25.zip (release) | 184ad8a16644e927f8e2530d8197ab44a505a45444e525d24a4327ec7159d12b | финальный, после стендовой стабилизации 23/23 + stress 80/80 + release_audit PASS |
 | YandexConnect-0.0.25-diagnostic.zip (стенд, fixture) | 8aa9f52151f0e94bb0cc1474b25cb65fb3db3a3cdd9b1e0d04eb104f0049fa4f | 718b6fccceaac5726bdd9014c3b411d07e9d585d |
 F1-F8: ownership state machine, latest-wins, pending latch, QueueGuard-сессия,
 унифицированный _launch_prepared, тест-хуки fixture. НЕ публиковался, на
