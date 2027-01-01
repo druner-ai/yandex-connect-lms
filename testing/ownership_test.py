@@ -686,14 +686,24 @@ def t20_pause_resume_matrix():
     ok = ok and played_ok(12)
     sub.append(("S3 pause->resume before sound", ok, f"mode={player_mode(MAC)} own={own()}"))
 
-    # S4: paused handoff (paused=1 inside the playable frame) -> resume
+    # S4 (F2b): paused handoff is DEFERRED — no LMS commands until resume.
+    # The frame position must be ACKed, the player left untouched.
     do_reset()
     inject_frame(frame(300, active=1, paused=1, prog=5000, title="S4"))
-    ok = wait_for(lambda: player_mode(MAC) == "pause" and current_url(MAC).startswith("yc://"),
-                  15, desc="S4 handoff paused")
+    ok = wait_for(lambda: log_count("DEFERRED (no LMS commands until resume") > 0,
+                  10, desc="S4 deferred")
+    ok = ok and log_count("paused handoff ACK (deferred)") > 0
+    time.sleep(2.5)
+    ok = ok and not current_url(MAC).startswith("yc://")
     inject_frame(frame(None, active=1, paused=0, prog=5000))
-    ok = ok and wait_for(lambda: player_mode(MAC) == "play", 10, desc="S4 resumed")
-    sub.append(("S4 paused handoff -> resume", ok, f"mode={player_mode(MAC)}"))
+    ok = ok and wait_for(lambda: current_url(MAC).startswith("yc://")
+                         and player_mode(MAC) == "play", 15, desc="S4 resumed url+play")
+    # The stand player may route via the LMS proxy after a stop (slow
+    # track_start) — wait for the PLAYING-confirmed seek, then position.
+    ok = ok and wait_for(lambda: log_count("position seek -> 5s") > 0, 15, desc="S4 seek applied")
+    ok = ok and wait_for(lambda: elapsed_time() >= 4.5, 10, desc="S4 position after seek")
+    sub.append(("S4 paused handoff deferred -> resume", ok,
+                f"url={current_url(MAC)} mode={player_mode(MAC)} elapsed={elapsed_time():.1f}s"))
 
     # S5: pause current track, then a NEW track arrives while paused -> resume
     do_reset()
@@ -703,10 +713,11 @@ def t20_pause_resume_matrix():
     assert wait_for(lambda: player_mode(MAC) == "pause", 8), "S5 pause"
     c0 = log_count("ynison: playing track=202")
     inject_frame(frame(202, active=1, paused=1, title="S5b"))
-    ok = wait_for(lambda: log_count("ynison: playing track=202") > c0, 15, desc="S5b dispatched")
-    ok = ok and wait_for(lambda: player_mode(MAC) == "pause", 12, desc="S5b stays paused")
+    ok = wait_for(lambda: log_count("DEFERRED (no LMS commands until resume") > 0,
+                  10, desc="S5b deferred")
     inject_frame(frame(None, active=1, paused=0))
-    ok = ok and wait_for(lambda: player_mode(MAC) == "play", 10, desc="S5 resumed")
+    ok = ok and wait_for(lambda: current_url(MAC).startswith("yc://")
+                         and player_mode(MAC) == "play", 15, desc="S5 resumed 202")
     sub.append(("S5 pause -> track change -> resume", ok, f"mode={player_mode(MAC)}"))
 
     # S6: play, pause, then a foreign source takes over — pause/resume

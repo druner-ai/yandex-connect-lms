@@ -113,6 +113,19 @@ my $ynisonLastReport = '-'; # last progress report sent / skip reason (observer)
 my $lastReportAt = 0;       # epoch of the last PutYnisonState sent (heartbeat pacing)
 my $lastResumeAt = 0;       # epoch of the last resume command (pause-in-flight anti-race)
 
+# F2b (0.0.26, astra-6.3 source-switch validation): a PAUSED handoff is
+# DEFERRED — we accept it logically (ACK with the frame position) but send
+# NO LMS commands until the app resumes. A play/pause/jump/seek/clear here
+# would either wake foreign Connect plugins (play command) or leave the
+# player in STOPPED (jump noplay — pause from stop is ignored by LMS 9.0.3
+# and the position is lost). Deferred means: Qobuz/local library keeps
+# playing untouched, the phone sees Daphile paused at the frame position.
+my $deferredKey = '';      # playable:queueIndex of the deferred paused handoff
+my $deferredQIdx = -1;
+my %deferredPl   = ();     # playable data to dispatch on resume
+my $deferredAckAt = 0;     # epoch of the last deferred ACK (re-ack pacing)
+my $pendingSeekSec = 0;    # frame-position seek to apply on confirmed PLAYING
+
 sub state        { return $state }
 sub cloud_active { return $cloudActive }
 sub own_state    { return $ownState }
@@ -287,6 +300,8 @@ sub test_reset {
 	$ynisonActive = 0; $ynisonPaused = 0; $ynisonItem = '';
 	$ynisonReportedPaused = -1;
 	$mirrorPausedByUs = 0;
+	$deferredKey = ''; $deferredQIdx = -1; %deferredPl = (); $deferredAckAt = 0;
+	$pendingSeekSec = 0;
 	@expectedEvents = ();
 	if ($client) { Plugins::YandexConnect::QueueGuard::clear($client); }
 	for my $op (keys %opaque) { delete $opaque{$op}; }
@@ -438,6 +453,16 @@ sub _observerTick {
 			: int($ynisonProgressMs || 0);   # last frame-known position, never a fake 0
 		$hbProg = $ynisonDurMs if $hbProg > $ynisonDurMs;
 		_report_to_ynison($hbPaused, $hbProg, $ynisonDurMs, 'heartbeat');
+	}
+
+	# F2b deferred re-ACK: a paused handoff we accepted logically holds no
+	# LMS state, so the regular heartbeat (OWNED+item) never fires. Re-ack
+	# the frame position every ~15 s to keep the app from revoking the
+	# transfer while the user keeps it paused.
+	if ($deferredKey ne '' && $ynisonActive && $ynisonConnected
+			&& $ynisonDurMs > 0 && (time() - $deferredAckAt) >= 15) {
+		_report_to_ynison(1, $ynisonProgressMs, $ynisonDurMs, 'deferred re-ACK');
+		$deferredAckAt = time();
 	}
 
 	Slim::Utils::Timers::setTimer(undef, time() + 10, \&_observerTick);
@@ -658,6 +683,14 @@ sub _playbackWatch {
 						"client=" . $watchClientId . " epoch=$epoch generation=$generation corr=g$generation");
 					_report_to_ynison(0, int($elapsed * 1000), int($durationSec * 1000), 'playback confirmed')
 						if $ynisonActive && $ynisonItem;
+					# F2b: apply the frame-position seek now that playback
+					# is confirmed playing (earlier seeks are ignored).
+					if ($pendingSeekSec > 0) {
+						my $sk = $pendingSeekSec;
+						$pendingSeekSec = 0;
+						$log->info("ynison: position seek -> ${sk}s corr=g$generation");
+						_exec($client, 'time', $sk);
+					}
 				}
 			}
 			$watchLastPos = $elapsed;
@@ -905,27 +938,18 @@ sub _launch_prepared {
 		$log->info($snap ? "SNAPSHOT_CAPTURED corr=g$generation" : "SNAPSHOT_SKIPPED (empty queue) corr=g$generation");
 	}
 
-	# Paused handoff (0.0.26): load the track WITHOUT a play command —
-	# the app hands over a paused session and a play would (a) make sound
-	# the app did not ask for and (b) wake foreign LMS plugins that react
-	# to play. Hold the player paused at the app's position instead.
+	# Paused (0.0.26 F2b): this branch is only reached when pause arrived
+	# MID-dispatch (deferred handoffs never get here — _apply_ynison_state
+	# holds them). The play command is already implied by the dispatch
+	# chain, so play + seek + pause keeps the position and ends paused
+	# (a jump-noplay would leave the player STOPPED, losing the position —
+	# LMS 9.0.3 ignores pause from stop).
 	if ($ynisonPaused) {
 		my $ok = eval {
 			# Isolate the queue: the old playlist must not survive our item,
 			# otherwise LMS auto-advances into foreign tracks when it ends.
 			_exec($client, 'playlist', 'clear');
-			_exec($client, 'playlist', 'add', $playUrl);
-			# 0.0.26 F2 (P0, astra-6.3 validation): `playlist index` WITHOUT
-			# _noplay calls controller->play() internally (LMS 9.0.3
-			# Commands.pm playlistJumpCommand) — the track would START
-			# despite the paused handoff. The correct no-start load is
-			# `playlist jump <idx> <fadein> noplay`: on a stopped player it
-			# only resetSongqueue()s. If a foreign source is still playing,
-			# stop it — the session was handed to us, and we must not let
-			# foreign audio keep running under our ownership.
-			_exec($client, 'stop') if !$client->isStopped();
-			_exec($client, 'playlist', 'jump', 0, 0, 'noplay');
-			_exec($client, 'time', int($ynisonProgressMs / 1000)) if $ynisonProgressMs > 0;
+			_exec($client, 'playlist', 'play', $playUrl);
 			_exec($client, 'pause', '1');
 			1
 		};
@@ -962,6 +986,11 @@ sub _launch_prepared {
 			return;
 		}
 	}
+
+	# Seek to the frame position only after playback is CONFIRMED playing
+	# (a seek during STREAM_OPENED/stopped is silently ignored by LMS).
+	# _playbackWatch applies it on the first confirmed PLAYING tick.
+	$pendingSeekSec = int($ynisonProgressMs / 1000);
 
 	set_state('DISPATCHED');
 }
@@ -1121,6 +1150,11 @@ sub _apply_ynison_state {
 	# The session moved away from our device. Only stop OUR item, and
 	# only when the current item is really ours (F4: never stop foreign).
 	if (!$ynisonActive) {
+		# F2b: a deferred paused handoff is discarded silently — nothing
+		# was ever sent to LMS, so there is nothing to undo.
+		$deferredKey = '';
+		$deferredQIdx = -1;
+		%deferredPl = ();
 		if ($ownState eq 'OWNED' || $ownState eq 'CLAIM_PENDING') {
 			if ($ownState eq 'OWNED' && _is_ours($client)) {
 				$log->info("ynison: device no longer active -> local stop (ours) corr=$corr");
@@ -1166,11 +1200,44 @@ sub _apply_ynison_state {
 			|| ($ownState ne 'OWNED' && $ownState ne 'CLAIM_PENDING' && $state ne 'PREPARING');
 
 		if ($needFire) {
-			$log->info("ynison: desired $key (own=$ownState cur=" . ($cur || '-') . ") -> dispatch corr=$corr");
-			_play_ynison_track($client, $pl, $ynisonDurMs, $qIdx);
+			if ($ynisonPaused) {
+				# F2b: paused handoff is DEFERRED — accept logically, no
+				# LMS commands (foreign source keeps playing untouched;
+				# jump-noplay/stop would destroy the position and silence
+				# without a real pause). Dispatch happens on Resume.
+				$deferredKey  = $key;
+				$deferredQIdx = $qIdx;
+				%deferredPl   = %$pl;
+				$log->info("ynison: desired $key paused -> DEFERRED (no LMS commands until resume; own=$ownState) corr=$corr");
+				if ($ynisonDurMs > 0) {
+					_report_to_ynison(1, $ynisonProgressMs, $ynisonDurMs,
+						'paused handoff ACK (deferred)');
+					$deferredAckAt = time();
+				}
+			} else {
+				$deferredKey = '';
+				$deferredQIdx = -1;
+				%deferredPl = ();
+				$log->info("ynison: desired $key (own=$ownState cur=" . ($cur || '-') . ") -> dispatch corr=$corr");
+				_play_ynison_track($client, $pl, $ynisonDurMs, $qIdx);
+			}
 		} else {
 			$log->info("ynison: desired $key already applied, no re-fire (own=$ownState) corr=$corr");
 		}
+		return;
+	}
+
+	# Resume of a DEFERRED paused handoff often arrives WITHOUT a playable
+	# (plain paused=0 frame). Dispatch the deferred item now.
+	if (!$ynisonPaused && $ynisonActive && $deferredKey ne '') {
+		my $dkey = $deferredKey;
+		my $dpl  = {%deferredPl};
+		my $dq   = $deferredQIdx;
+		$deferredKey = '';
+		$deferredQIdx = -1;
+		%deferredPl = ();
+		$log->info("ynison: resume without playable -> dispatch deferred $dkey corr=$corr");
+		_play_ynison_track($client, $dpl, $ynisonDurMs, $dq);
 		return;
 	}
 

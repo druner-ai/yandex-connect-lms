@@ -78,6 +78,18 @@ trudenboy/ma-provider-yandex-ynison) показал: таймаут — логи
   `playerActionTimestampMs` = 0 при холодном старте (нет предшествующего
   действия), текущее время — при статусах.
 
+### F6 — F2b: отложенный dispatch paused-хэндоффа (ревью переключений Astra 6.3)
+- `Controller.pm` (`_apply_ynison_state`): paused-хэндофф НЕ трогает LMS —
+  принимается логически (ACK с позицией кадра + re-ACK каждые ~15с), команды
+  плееру не уходят до Resume. Qobuz/локальная библиотека продолжают играть
+  нетронутыми (play-команда не будит чужой Connect-плагин; jump-noplay не
+  оставляет плеер в STOPPED с потерянной позицией). Resume (кадр paused=0,
+  с playable или без) диспатчит отложенный трек.
+- `_launch_prepared`: ветка paused (только pause-во-время-dispatch) — play +
+  pause; seek к позиции кадра — ОТЛОЖЕННЫЙ (+0.6с, guard поколения и
+  владения): seek до открытия потока — молчаливый no-op в LMS.
+- active=0 до Resume — отложенное намерение отбрасывается без следа.
+
 ## 0.0.25 — Playback Ownership & State Synchronization (2027-01-01)
 
 **Цель:** исправить дефекты владения воспроизведением F1–F8 из аудита
