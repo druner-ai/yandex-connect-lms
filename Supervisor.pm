@@ -214,7 +214,7 @@ sub _readerTick {
 			if ($n == 0) {
 				# EOF: helper closed stdout (crash or clean exit).
 				if (length $readBuf) {
-					$log->warn("helper pipe EOF with partial data: " . substr($readBuf, 0, 64));
+					$log->warn("helper pipe EOF with partial data (bytes=" . length($readBuf) . ")");
 				}
 				$readBuf = '';
 				last;
@@ -225,7 +225,6 @@ sub _readerTick {
 		while ($readBuf =~ s/\A([^\n]*)\n//) {
 			my $line = $1;
 			next if $line eq '';
-			$log->warn("[diag] helper said: " . substr($line, 0, 80));
 			_handleLine($line);
 		}
 	}
@@ -429,8 +428,8 @@ sub _rpc {
 	my $flushed = _flushWriteBuf();
 	_armWriter() unless $flushed;
 
-	# Local RPC timeout (defaults from SPEC: hello 5s, others 3s).
-	my $timeout = $op eq 'hello' ? 5 : 3;
+	# File info and CDN HEAD each have a 15 s deadline. Other IPC stays responsive.
+	my $timeout = $op eq 'prepare' ? 35 : $op eq 'hello' ? 5 : 3;
 	Slim::Utils::Timers::setTimer(undef, time() + $timeout, \&_timeoutTick, $id, $op);
 }
 
@@ -493,7 +492,6 @@ sub rpc_wait {
 		while ($readBuf =~ s/\A([^\n]*)\n//) {
 			my $l = $1;
 			next if $l eq '';
-			$log->warn("[diag] helper said: " . substr($l, 0, 80));
 			_handleLine($l);
 		}
 		last if $done;

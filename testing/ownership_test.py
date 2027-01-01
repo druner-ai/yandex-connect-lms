@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Ownership regression tests T01-T23 for YandexConnect 0.0.25.
+# Ownership regression tests T01-T33 for YandexConnect 0.0.26; T34: Go tests.
 # Runs against the isolated stand: yc-lms (LMS 9, fixture mode) +
 # REALTIME paced squeezelite (PLAYER_RT, stdout -> pv throttle, ~1.0x) or
 # FAST null-output (PLAYER_DEBUG) for logic-only runs.
@@ -114,11 +114,17 @@ def settings_post(fields, save=False):
     return http_retry(lambda: urllib.request.urlopen(req, timeout=20)).read().decode()
 
 
-def set_prefs(player=None, realtime=1):
+# RT already clocks decoded PCM at 44.1 kHz stereo S32. Pacing compressed
+# bytes at the *average* bitrate as well can starve the decoder on VBR.
+# Use the same unthrottled relay as on a hardware player, not two clocks.
+HELPER_THROTTLE = int(PROFILE == "fast")
+
+
+def set_prefs(player=None, realtime=HELPER_THROTTLE):
     base = {"pref_player_id": player or MAC,
             "pref_quality": "prefer_lossless",
             "pref_transport_mode": "custom_protocol",
-            "pref_device_name": "Daphile Hi-Fi",
+            "pref_device_name": "YandexConnect TEST STAND",
             "pref_enabled": "1",
             "pref_fixture_realtime": str(realtime)}
     settings_post(base, save=True)
@@ -316,6 +322,9 @@ def t03_same_track_reselect():
     play_foreign(FOREIGN)
     assert own_is("FOREIGN_SOURCE", 8)
     c0 = log_count("ynison: playing track=300")
+    # A title change is metadata, not a user action. Require device re-selection.
+    inject_frame(frame(None, active=0))
+    assert current_url(MAC) == FOREIGN and player_mode(MAC) == "play"
     inject_frame(frame(300, title="B again"))
     ok = played_ok(12) and log_count("ynison: playing track=300") > c0
     check("T03 same track re-dispatched after foreign source", ok,
@@ -335,6 +344,7 @@ def t04_rapid_switch():
     time.sleep(1.5)
     st = ctl_status()
     ok = ok and st.get("desired_key", "").startswith("202:")
+    ok = ok and played_ok() and ctl_status()["applied_key"] == "202:0"
     check("T04 latest-wins: only C plays", ok,
           f"desired={st.get('desired_key')} own={st.get('own')}")
 
@@ -342,7 +352,7 @@ def t04_rapid_switch():
 def t05_late_callback():
     """T05: запоздавший результат prepare(A) не меняет playback."""
     do_reset()
-    inject_frame(frame(300, title="A"))
+    inject_frame(dict(frame(300, title="A"), fixture_delay_ms=800))
     inject_frame(frame(101, title="B-final"))
     assert played_ok(12)
     time.sleep(1.0)
@@ -350,7 +360,7 @@ def t05_late_callback():
     stale = log_count("STALE_CALLBACK_DROPPED") > 0
     time.sleep(2.0)
     u2 = current_url(MAC)
-    ok = u1 == u2 and u2.startswith("yc://")
+    ok = stale and ctl_status()["applied_key"] == "101:0" and u1 == u2 and u2.startswith("yc://")
     check("T05 late callback harmless" + (" (STALE logged)" if stale else ""), ok,
           f"url stable={u1 == u2}")
 
@@ -559,6 +569,8 @@ def _t14_body():
     log_mark()
     time.sleep(5)
     ok = ok and log_count("PROGRESS_REPORT_SENT") == 0
+    if not ok:
+        print("    T14 samples (wall/position):", " ".join(f"{x:.2f}/{y:.2f}" for x,y in samples))
     check("T14 progress: growth/pause/resume/EOF-clamp/item/foreign-stop", ok,
           f"growth={elN - el0:.1f}s/{wall:.0f}s rate={rate:.2f}x pause_d={abs(p2 - p1):.1f}s "
           f"resume_d={r2 - r1:.1f}s reports_after_foreign={log_count('PROGRESS_REPORT_SENT')}")
@@ -568,19 +580,8 @@ def t14_progress_reporting():
     """T14 (REALTIME): duration>0; позиция растёт последовательно >=30s
     wall; на паузе не растёт; resume работает; progress<=duration;
     отчёты принадлежат нашему треку; после FOREIGN_SOURCE отчёты
-    прекращаются. One full re-run is allowed when the RT stand player
-    self-stops mid-measure (infra: squeezelite stdout pipe stalls under
-    pause/resume pressure) — the PASS criteria are unchanged."""
-    for attempt in (1, 2):
-        try:
-            _t14_body()
-            return
-        except AssertionError as e:
-            if (attempt == 1 and str(e) == "takeover failed"
-                    and log_count("playback stopped by user") > 0):
-                print("  [infra] stand player self-stopped mid-test; full re-run")
-                continue
-            raise
+    прекращаются. Only a logged missing LMS player permits diagnostic retry."""
+    _t14_body()
 
 
 def t15_natural_eof():
@@ -592,7 +593,7 @@ def t15_natural_eof():
     assert played_ok(15), "dispatch failed"
     ok = wait_for(lambda: log_count("ENDED") > 0, 70, desc="ENDED (60s RT fixture)")
     stopped = log_count("stopped by user")
-    check("T15 natural EOF detected, not manual stop", ok,
+    check("T15 natural EOF detected, not manual stop", ok and not stopped and not snap()["exists"],
           f"ENDED={log_count('ENDED')} manual={stopped}")
 
 
@@ -661,7 +662,8 @@ def t20_pause_resume_matrix():
 
     # S1: pause arrives while prepare is in flight
     do_reset()
-    inject_frame(frame(300, title="S1"))
+    inject_frame(dict(frame(300, title="S1"), fixture_delay_ms=600))
+    assert ctl_status()["state"] == "PREPARING", "S1 missed prepare"
     inject_frame(frame(None, active=1, paused=1))
     ok = wait_for(lambda: current_url(MAC).startswith("yc://"), 15, desc="S1 url")
     ok = ok and wait_for(lambda: player_mode(MAC) == "pause", 8, desc="S1 paused")
@@ -707,6 +709,7 @@ def t20_pause_resume_matrix():
     psl = log_grep("post-seek position")
     pm = re.search(r"progress_ms=(\d+)", psl)
     ok = ok and (pm is not None and int(pm.group(1)) >= 34000)
+    ok = ok and seek_evidence(35000) and log_count("playback confirmed") == 0
     sub.append(("S4 paused handoff deferred -> resume+seek", ok,
                 f"url={current_url(MAC)} mode={player_mode(MAC)} elapsed={elapsed_time():.1f}s"))
 
@@ -717,6 +720,7 @@ def t20_pause_resume_matrix():
     inject_frame(frame(None, active=1, paused=1))
     assert wait_for(lambda: player_mode(MAC) == "pause", 8), "S5 pause"
     c0 = log_count("ynison: playing track=202")
+    old_item = current_url(MAC)
     inject_frame(frame(202, active=1, paused=1, title="S5b"))
     ok = wait_for(lambda: log_count("DEFERRED (no LMS commands until resume") > 0,
                   10, desc="S5b deferred")
@@ -725,6 +729,9 @@ def t20_pause_resume_matrix():
                          desc="S5b dispatched (202)")
     ok = ok and wait_for(lambda: current_url(MAC).startswith("yc://")
                          and player_mode(MAC) == "play", 15, desc="S5 resumed 202")
+    ok = ok and current_url(MAC) != old_item and ctl_status()["applied_key"] == "202:0"
+    after_ack = log_grep("PROGRESS_REPORT_SENT").split("paused handoff ACK (deferred)")[-1]
+    ok = ok and "key=101:0" not in after_ack
     sub.append(("S5 pause -> track change -> resume", ok, f"mode={player_mode(MAC)}"))
 
     # S6: play, pause, then a foreign source takes over — pause/resume
@@ -734,12 +741,16 @@ def t20_pause_resume_matrix():
     assert played_ok(15), "S6 dispatch"
     inject_frame(frame(None, active=1, paused=1))
     assert wait_for(lambda: player_mode(MAC) == "pause", 8), "S6 pause"
+    inject_frame(frame(202, paused=1, prog=26000))
+    assert ctl_status()["deferred_key"] == "202:0"
     play_foreign(FOREIGN2)
     ok = own_is("FOREIGN_SOURCE", 10)
     ok = ok and current_url(MAC) == FOREIGN2
     log_mark()
     inject_frame(frame(None, active=1, paused=0))     # resume must NOT touch D
+    inject_frame(frame(202, prog=26000))
     time.sleep(3)
+    ok = ok and not log_count("LMS_COMMAND") and not log_count("PROGRESS_REPORT_SENT")
     ok = ok and player_mode(MAC) == "play" and current_url(MAC) == FOREIGN2
     ok = ok and log_count("remote resume -> local resume") == 0
     ok = ok and log_count("desired paused reconcile") == 0
@@ -769,10 +780,9 @@ def t21_suppression_precision():
     inject_frame(frame(300, title="C1"))
     assert wait_for(lambda: current_url(MAC).startswith("yc://"), 12, desc="C1 dispatched"), \
         "C1 dispatch never landed"
-    if own() != "OWNED":      # still claiming -> play foreign NOW
-        play_foreign(FOREIGN)
-    else:
-        play_foreign(FOREIGN)  # confirmed already -> C2-equivalent
+    inject_event("test_fault", {"hold": 1})
+    assert own() == "CLAIM_PENDING", "C1 missed claim"
+    play_foreign(FOREIGN)
     ok = own_is("FOREIGN_SOURCE", 12)
     ok = ok and log_count("FOREIGN_NEWSONG") > 0
     sub.append(("C1 foreign newsong during claim", ok, f"own={own()}"))
@@ -836,6 +846,7 @@ def t22_progress_report_delivery():
     m = re.search(r"REPORT_TRANSPORT paused=(\d) progress_ms=(\d+) duration_ms=(\d+) transport=(\S+)",
                   lines)
     ok = ok and m is not None
+    ok = ok and log_count("REPORT_RECEIVED ipc=") > 0 and log_count("REPORT_RESULT .*result=fixture-mock") > 0
     if m:
         paused_ok = m.group(1) == "0"    # playing report: not paused
         prog = int(m.group(2)); dur = int(m.group(3))
@@ -860,6 +871,9 @@ def t23_same_track_after_external_takeover():
     assert played_ok(15), "B"
     play_foreign(FOREIGN)                       # внешний A
     assert own_is("FOREIGN_SOURCE", 10), "takeover"
+    # A title change is metadata, not a user action. Require device re-selection.
+    inject_frame(frame(None, active=0))
+    assert current_url(MAC) == FOREIGN and player_mode(MAC) == "play"
     inject_frame(frame(300, title="B again"))   # явная повторная передача B
     assert played_ok(15), "B re-dispatch"
     c0 = log_count("ynison: playing track=300")
@@ -873,6 +887,335 @@ def t23_same_track_after_external_takeover():
     ok = u1 == u2 and u2.startswith("yc://") and u2 != FOREIGN and c1 == c0
     check("T23 same B after takeover; stale frames harmless", ok,
           f"url={u2} dispatches+{c1 - c0}")
+
+
+
+FOREIGN3 = f"file://{FIX}/t60c.mp3"
+
+
+def playlist():
+    st = jrpc([MAC, ["status", 0, 100, "tags:u"]])
+    return [i["url"] for i in st.get("playlist_loop", [])], int(st.get("playlist_cur_index") or 0), st
+
+
+def t24_queue():
+    do_reset()
+    try:
+        play_foreign(FOREIGN)
+        # A jump while the first local stream is still opening can abort
+        # that stream (zero-byte GET) and make LMS skip the requested index.
+        assert wait_for(lambda: current_url(MAC) == FOREIGN and elapsed_time() > 1, 6,
+                        desc="T24 first local stream not yet playing")
+        for url in (FOREIGN2, FOREIGN3):
+            jrpc([MAC, ["playlist", "add", url]])
+        jrpc([MAC, ["playlist", "shuffle", 1]])
+        jrpc([MAC, ["playlist", "repeat", 2]])
+        assert wait_for(lambda: len(playlist()[0]) == 3 and playlist()[1] == 0, 4,
+                        desc="T24 shuffled playlist not loaded")
+        jrpc([MAC, ["playlist", "jump", 1]])
+        assert wait_for(lambda: playlist()[1] == 1 and elapsed_time() > 2, 10,
+                        desc="T24 second local track not progressing"), f"index={playlist()[1]}"
+        before, idx, st = playlist()
+        assert len(before) == 3 and int(st["playlist shuffle"]) == 1 and int(st["playlist repeat"]) == 2
+        inject_frame(frame(300))
+        assert played_ok() and len(playlist()[0]) == 1
+        s = snap()
+        assert s["index"] == 1 and s["item_count"] == 3 and s["time"] >= 2, str(s)
+        assert (s["shuffle"], s["repeat"]) == (1, 2)
+        inject_frame(frame(None, active=0))
+        assert wait_for(lambda: playlist()[:2] == (before, idx) and player_mode(MAC) == "pause", 5)
+        _, _, st = playlist()
+        assert int(st["playlist shuffle"]) == 1 and int(st["playlist repeat"]) == 2
+        assert abs(elapsed_time() - s["time"]) < 0.5
+        jrpc([MAC, ["play"]])
+        assert wait_for(lambda: current_url(MAC) == before[idx] and elapsed_time() > s["time"] + 1, 8)
+        check("T24 ordered queue, index, position, shuffle/repeat, explicit resume", True,
+              f"items=3 idx=1 pos={s['time']:.2f}s")
+    finally:
+        jrpc([MAC, ["playlist", "shuffle", 0]])
+        jrpc([MAC, ["playlist", "repeat", 0]])
+
+
+def t28_foreign_fence():
+    do_reset()
+    first = frame(300, title="B")
+    inject_frame(first)
+    assert played_ok()
+    play_foreign(FOREIGN)
+    assert own_is("FOREIGN_SOURCE")
+    log_mark()
+    for fr in (first, dict(first, rid="other"), frame(300, paused=1, prog=35000),
+               frame(300, title="B again"), frame(202, prog=12000)):
+        inject_frame(fr)
+    time.sleep(3.3)
+    inject_frame(first)
+    time.sleep(1)
+    assert current_url(MAC) == FOREIGN and own() == "FOREIGN_SOURCE"
+    assert not log_count("WATCH_ITEM_ASSIGNED") and not log_count("PROGRESS_REPORT_SENT")
+    inject_frame(frame(None, active=0))
+    inject_frame(first)
+    assert played_ok() and log_count("WATCH_ITEM_ASSIGNED") == 1
+    check("T28 only a fresh activation reclaims player", True)
+
+
+def sqz_starts():
+    out = subprocess.check_output(["docker", "exec", "yc-sqz-rt", "grep", "-ac",
+                                   "track start sample rate:", "/tmp/sqz-rt.log"])
+    return int(out)
+
+
+def t29_silent_restore():
+    for target in (FOREIGN3, None):
+        do_reset()
+        play_foreign(FOREIGN)
+        assert wait_for(lambda: elapsed_time() > 1, 8)
+        inject_frame(frame(300))
+        assert wait_for(lambda: ctl_status()["state"] == "PLAYING", 12)
+        starts = sqz_starts()
+        inject_frame(frame(None, active=0))
+        assert wait_for(lambda: current_url(MAC) == FOREIGN and player_mode(MAC) == "pause", 3)
+        time.sleep(0.5)
+        assert starts == sqz_starts(), "hidden playback on restore"
+        if target:
+            play_foreign(target)
+            assert url_is(target)
+        else:
+            inject_frame(frame(101))
+            assert played_ok()
+        time.sleep(4.5)
+        assert player_mode(MAC) == "play" and elapsed_time() > 0.5
+    check("T29 restore: zero decoder starts, no delayed pause", True)
+
+
+def reports():
+    return [tuple(map(int, row)) for row in re.findall(
+        r"paused=(\d) progress_ms=(\d+) duration_ms=(\d+)", log_grep("PROGRESS_REPORT_SENT"))]
+
+
+def seek_evidence(target):
+    opened = re.findall(r"bytes=(\d+) range=(\d+)-(\d+)", log_grep("STREAM_OPENED item="))
+    if not opened:
+        return False
+    size, start, end = map(int, opened[-1])
+    if not (0 < start < size and abs(start - size * target / 60000) < 100 and end == size - 1):
+        return False
+    first = elapsed_time()
+    time.sleep(1.5)
+    last = elapsed_time()
+    print(f"    seek target={target} range={start}-{end} position={first:.2f}->{last:.2f}s")
+    return target / 1000 - 1 <= first < target / 1000 + 5 and last > first + 0.8
+
+
+def t25_deferred():
+    for mode in ("empty", "play", "pause", "stop"):
+        do_reset()
+        if mode != "empty":
+            play_foreign(FOREIGN)
+            assert wait_for(lambda: elapsed_time() > 1, 6)
+            if mode == "play":
+                jrpc([MAC, ["playlist", "repeat", 1]])  # 60s file; keep playing during the 65s hold
+            else:
+                jrpc([MAC, [mode, 1]])
+            assert player_mode(MAC) == mode
+        try:
+            hold = frame(101, paused=1, prog=12500)
+            inject_frame(hold)
+            inject_frame(dict(hold, rid="echo", status_self=True))
+            inject_frame({"is_active": 1, "has_status": False})
+            inject_frame(dict(hold, rid="repeat"))
+            assert reports() == [(1, 12500, 60000)]
+            if mode in ("empty", "play"):
+                time.sleep(65)
+                acks = reports()
+                assert len(acks) >= 3 and set(acks) == {(1, 12500, 60000)}, acks
+                assert log_count("deferred re-ACK") >= 2 and not log_count("heartbeat")
+                print(f"    hold {mode} 65s: {len(acks)} consistent reports")
+            assert ctl_status()["state"] == "DEFERRED" and not log_count("LMS_COMMAND")
+            assert not log_count("PREPARE_REQUEST") and not log_count("FAILED")
+            assert current_url(MAC) == (FOREIGN if mode != "empty" else "")
+            assert player_mode(MAC) == ("stop" if mode == "empty" else mode)
+            if mode in ("pause", "stop"):
+                inject_frame({"is_active": 1, "progress_ms": 0, "paused": True})
+                assert reports()[-1] == (1, 0, 60000)
+                if mode == "stop":
+                    inject_frame({"is_active": 1, "has_queue": True, "paused": False})
+                    assert not ctl_status()["deferred_key"] and not log_count("LMS_COMMAND")
+                    continue
+            else:
+                inject_frame({"is_active": 1, "progress_ms": 35000, "paused": True})
+            resume = {"is_active": 1, "paused": False, "fixture_delay_ms": 500}
+            if mode != "empty":
+                resume.update(playable=hold["playable"], queue_index=0)
+            inject_frame(resume)
+            inject_frame(dict(resume, rid="other"))
+            inject_frame(dict(hold, status_self=True, rid="late"))
+            assert played_ok(15) and ctl_status()["applied_key"] == "101:0"
+            assert log_count("PREPARE_REQUEST key=101:0 duration=60000") == 1
+            assert log_count("WATCH_ITEM_ASSIGNED") == 1 and log_count("LMS_COMMAND playlist play") == 1
+            if mode != "pause":
+                assert seek_evidence(35000) and log_count("post-seek position") == 1
+                assert all(p >= 34000 for paused, p, _ in reports() if not paused)
+            else:
+                assert elapsed_time() < 6 and not log_count("position seek")
+        finally:
+            jrpc([MAC, ["playlist", "repeat", 0]])
+    do_reset()
+    inject_frame(frame(300, paused=1, prog=35000))
+    try:
+        set_prefs(player=BOGUS_MAC)
+        inject_frame(frame(None, active=0))
+    finally:
+        set_prefs(player=MAC)
+    action("client_new")
+    inject_frame(frame(None))
+    assert not ctl_status()["deferred_key"] and not log_count("LMS_COMMAND")
+    check("T25 two 65s holds, sparse resume, zero seek, no-client revoke", True)
+
+
+def t26_prepare_cancel():
+    for why in ("inactive", "foreign", "lost", "unbound"):
+        do_reset()
+        inject_frame(dict(frame(300), fixture_delay_ms=1400))
+        assert ctl_status()["state"] == "PREPARING"
+        if why == "foreign":
+            play_foreign(FOREIGN)
+        elif why == "lost":
+            inject_event("ynison_connection_lost", {})
+        else:
+            try:
+                if why == "unbound":
+                    set_prefs(player=BOGUS_MAC)
+                inject_frame(frame(None, active=0))
+            finally:
+                set_prefs(player=MAC)
+        assert wait_for(lambda: log_count("STALE_CALLBACK_DROPPED") == 1, 5)
+        assert not log_count("LMS_COMMAND") and not log_count("PROGRESS_REPORT_SENT")
+        assert not ctl_status()["preparing_key"] and not snap()["exists"]
+        if why == "foreign":
+            assert current_url(MAC) == FOREIGN and player_mode(MAC) == "play"
+    do_reset()
+    inject_frame(dict(frame(300), fixture_delay_ms=3600))
+    for i in range(4):
+        inject_frame(dict(frame(300), rid=f"copy-{i}"))
+    assert played_ok(14) and log_count("PREPARE_REQUEST") == 1
+    check("T26 cancelled prepare x4 and 3.6s single-flight", True)
+
+
+def t27_claim_cancel():
+    for why in ("inactive", "foreign", "stop"):
+        do_reset()
+        inject_frame(frame(300))
+        assert url_is_yc()
+        inject_event("test_fault", {"hold": 1})
+        assert own() == "CLAIM_PENDING" and player_mode(MAC) == "play"
+        if why == "foreign":
+            play_foreign(FOREIGN2)
+            assert url_is(FOREIGN2)
+        elif why == "stop":
+            jrpc([MAC, ["stop"]])
+        if why != "stop":
+            inject_frame(frame(None, active=0))
+        assert own_is("IDLE") and not snap()["exists"]
+        assert not ctl_status()["watch_armed"] and not ctl_status()["opaque_count"]
+        time.sleep(1)
+        assert not log_count("PROGRESS_REPORT_SENT")
+        if why == "foreign":
+            assert current_url(MAC) == FOREIGN2 and player_mode(MAC) == "play" and not log_count("LMS_COMMAND stop")
+        else:
+            assert player_mode(MAC) != "play"
+    check("T27 exact item only in CLAIM_PENDING cancellation", True)
+
+
+def t30_resume_seek():
+    do_reset()
+    inject_frame(frame(300))
+    assert wait_for(lambda: ctl_status()["state"] == "PLAYING", 10)
+    inject_frame(dict(frame(300, paused=1, prog=1300), status_version="1"))
+    assert wait_for(lambda: player_mode(MAC) == "pause", 5)
+    inject_frame(dict(frame(300, paused=1, prog=35000), status_version="2"))
+    inject_frame(dict(frame(300, prog=35000), status_version="3"))
+    assert wait_for(lambda: player_mode(MAC) == "play" and log_count("post-seek position") == 1, 12)
+    assert seek_evidence(35000) and own() == "OWNED"
+    inject_frame(dict(frame(300, prog=5000), status_version="4"))
+    assert wait_for(lambda: log_count("post-seek position") == 2, 12)
+    assert seek_evidence(5000)
+    inject_frame(dict(frame(300, prog=35000, paused=1), status_self=True))
+    time.sleep(1)
+    assert log_count("position seek") == 2 and player_mode(MAC) == "play"
+    inject_frame(frame(300, paused=1))
+    assert wait_for(lambda: player_mode(MAC) == "pause", 5)
+    inject_frame(frame(300))
+    assert wait_for(lambda: player_mode(MAC) == "play", 5, step=0.1)
+    jrpc([MAC, ["pause", 1]])
+    time.sleep(1.3)
+    assert own() == "OWNED" and player_mode(MAC) == "pause" and not log_count("stopped by user")
+    check("T30 pause/seek/resume, playing seek, echo and user pause", True)
+
+
+def t31_local_actions():
+    do_reset()
+    inject_frame(frame(300))
+    assert played_ok()
+    inject_frame(frame(None, paused=1))
+    assert wait_for(lambda: player_mode(MAC) == "pause", 5, step=0.1)
+    jrpc([MAC, ["pause", 0]])
+    time.sleep(1)
+    assert player_mode(MAC) == "play" and own() == "OWNED"
+    inject_frame(frame(101))
+    assert wait_for(lambda: ctl_status()["applied_key"] == "101:0", 4, step=0.1)
+    jrpc([MAC, ["stop"]])
+    assert own_is("IDLE") and not snap()["exists"]
+    inject_frame(frame(101, prog=8000))
+    time.sleep(1)
+    assert player_mode(MAC) == "stop" and not ctl_status()["watch_armed"]
+    inject_frame(frame(None, active=0))
+    inject_frame(frame(202))
+    assert played_ok() and ctl_status()["applied_key"] == "202:0"
+    check("T31 opposite pause, stop during replacement, new generation", True)
+
+
+def t32_no_url():
+    do_reset()
+    inject_frame(frame(300))
+    assert url_is_yc()
+    inject_event("test_fault", {"empty": 1})
+    assert own_is("FOREIGN_SOURCE", 5) and not ctl_status()["watch_armed"]
+    assert not log_count("PROGRESS_REPORT_SENT") and not log_count("started item=")
+    do_reset()
+    inject_frame(frame(300))
+    assert wait_for(lambda: ctl_status()["state"] == "PLAYING", 10)
+    inject_frame(frame(202, paused=1, prog=24000))
+    time.sleep(22)
+    assert log_count("deferred re-ACK") or wait_for(lambda: log_count("deferred re-ACK"), 6)
+    assert set(reports()[1:]) == {(1, 24000, 60000)}
+    play_foreign(FOREIGN2)
+    assert own_is("FOREIGN_SOURCE")
+    log_mark()
+    inject_frame(frame(202))
+    inject_frame(frame(None))
+    time.sleep(41)
+    assert current_url(MAC) == FOREIGN2 and player_mode(MAC) == "play" and elapsed_time() > 35
+    assert not log_count("LMS_COMMAND") and not reports() and not ctl_status()["deferred_key"]
+    check("T32 missing URL bounded, A silent after B ACK, two heartbeat windows", True)
+
+
+def t33_stale_snapshot():
+    do_reset()
+    play_foreign(FOREIGN)
+    assert wait_for(lambda: elapsed_time() > 1, 8)
+    inject_frame(frame(300))
+    assert wait_for(lambda: ctl_status()["state"] == "PLAYING", 10)
+    old = snap()["session"]
+    jrpc([MAC, ["stop"]])
+    assert own_is("IDLE") and not snap()["exists"] and not log_count("ENDED")
+    play_foreign(FOREIGN2)
+    assert wait_for(lambda: elapsed_time() > 1, 8)
+    inject_frame(frame(None, active=0))
+    inject_frame(frame(101))
+    assert played_ok() and snap()["session"] != old
+    inject_frame(frame(None, active=0))
+    assert url_is(FOREIGN2) and player_mode(MAC) == "pause" and not snap()["exists"]
+    check("T33 manual stop clears snapshot; release restores latest queue", True)
 
 
 TESTS = [
@@ -899,6 +1242,16 @@ TESTS = [
     ("T21", t21_suppression_precision),
     ("T22", t22_progress_report_delivery),
     ("T23", t23_same_track_after_external_takeover),
+    ("T24", t24_queue),
+    ("T25", t25_deferred),
+    ("T26", t26_prepare_cancel),
+    ("T27", t27_claim_cancel),
+    ("T28", t28_foreign_fence),
+    ("T29", t29_silent_restore),
+    ("T30", t30_resume_seek),
+    ("T31", t31_local_actions),
+    ("T32", t32_no_url),
+    ("T33", t33_stale_snapshot),
 ]
 
 
@@ -918,14 +1271,13 @@ def main():
         if p.get("name") == WANT_PLAYER:
             MAC = p.get("playerid")
             break
-    if not MAC and players:
-        MAC = players[0].get("playerid")
     if not MAC:
         print("FATAL: no player on the stand")
         sys.exit(2)
     print(f"profile={PROFILE} player={MAC} ({WANT_PLAYER})")
-    set_prefs(player=MAC, realtime=1)
-    # helper restart with --fixture-throttle. One-shot connection ONLY:
+    assert ctl_status().get("own"), "not a fixture stand"
+    set_prefs(player=MAC)
+    # Apply pacing preference. One-shot connection ONLY:
     # Slim::Web::HTTP merges $client->params into every later request on a
     # keep-alive connection, so a reconnect POST here would stick and
     # restart the helper on every subsequent poll (broke T14 takeovers).
@@ -935,7 +1287,16 @@ def main():
     req.add_header("Connection", "close")
     http_retry(lambda: urllib.request.urlopen(req, timeout=20)).read()
     time.sleep(6)
-    print("stand ready, helper mode=fixture")
+    assert ctl_status().get("own"), "fixture hook unavailable"
+    args = subprocess.check_output(["docker", "exec", "yc-lms", "ps", "-C", "yandex-connect",
+                                    "-o", "args="], text=True).splitlines()
+    assert len(args) == 1 and "--fixture-manifest" in args[0]
+    assert ("--fixture-throttle" in args[0]) == bool(HELPER_THROTTLE), "wrong helper pacing"
+    if PROFILE == "rt":
+        sink = subprocess.check_output(["docker", "exec", "yc-sqz-rt", "ps", "-C", "pv",
+                                        "-o", "args="], text=True)
+        assert "-L 352800" in sink, "PCM sink not paced at stereo S32/44100"
+    print(f"stand ready, helper mode=fixture throttle={HELPER_THROTTLE}")
 
     def run_suite(run_label):
         global CURRENT_TEST
@@ -972,7 +1333,8 @@ def main():
         print(f"helper processes at exit: {hc}")
     except Exception as e:
         print(f"helper count probe failed: {e}")
-    sys.exit(0 if passed == len(results) else 1)
+    expected = len(STRESS_TESTS) * STRESS_ROUNDS if stress else (1 if only else len(TESTS))
+    sys.exit(0 if passed == len(results) == expected and not FIRST_ERRORS else 1)
 
 
 if __name__ == "__main__":

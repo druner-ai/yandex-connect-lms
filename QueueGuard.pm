@@ -7,19 +7,14 @@ package Plugins::YandexConnect::QueueGuard;
 #  - the snapshot of the ORIGINAL queue is taken ONCE per ownership
 #    session (capture() is a no-op while a snapshot already exists);
 #    Yandex A -> B -> C transitions must not replace it;
-#  - restore() loads the original item back WITHOUT autostart (paused),
-#    only when the queue is still ours or empty — it must never
-#    overwrite a newer local choice of the user;
-#  - yc:// snapshots are never restored (released handles).
-#
-# P0 scope: snapshot = current URL + position + shuffle/repeat + status.
-# Full queue order/repeats restoration lands in P1/P3 (documented).
+#  - restore the entire playlist and its shuffle permutation, but only
+#    if the exact captured session still controls the only queue item;
+#  - never issue play or schedule a future pause.
 
 use strict;
 use warnings;
 
 use Slim::Utils::Log;
-use Slim::Utils::Timers;
 use Slim::Player::Playlist;
 
 my $log = Slim::Utils::Log->addLogCategory({
@@ -39,55 +34,26 @@ sub capture {
 	return $snapshots{$client->id} if $snapshots{$client->id};
 
 	my $id = $client->id;
-	# execute() returns the Slim::Control::Request OBJECT — the result
-	# hash lives behind getResult(). Hash access on the object yields
-	# nothing (observed: items=0 / empty captures on the real LMS).
-	my $status = $client->execute(['status', 0, 100]);
-	$status = $status->getResult() if $status && ref($status) && eval { $status->can('getResult') };
-	$status = {} unless $status && ref($status) eq 'HASH';
-
-	# 'status' response: playlist_loop entries + 'playlist index',
-	# 'time', 'mode' (paused), 'playlist shuffle'/'playlist repeat'.
-	my ($cur, $index, $time, $paused, $shuffle, $repeat);
-	if ($status && ref($status) eq 'HASH') {
-		$index = $status->{'playlist index'} || 0;
-		$time  = $status->{'time'} || 0;
-		$paused = (($status->{'mode'} || '') eq 'pause') ? 1 : 0;
-		$shuffle = $status->{'playlist shuffle'} || 0;
-		$repeat  = $status->{'playlist repeat'} || 0;
-	}
-
-	# Current URL: ask the player for its current playlist item.
-	my $itemCount = 0;
-	my $titles = $client->execute(['status', 0, 100]);
-	$titles = $titles->getResult() if $titles && ref($titles) && eval { $titles->can('getResult') };
-	$titles = {} unless $titles && ref($titles) eq 'HASH';
-	if ($titles && ref($titles) eq 'HASH' && ref($titles->{'playlist_loop'}) eq 'ARRAY') {
-		$itemCount = scalar @{$titles->{'playlist_loop'}};
-		if ($itemCount) {
-			$index = $titles->{'playlist index'} // $index;
-			$index = 0 if $index < 0 || $index >= $itemCount;
-			my $item = $titles->{'playlist_loop'}->[$index];
-			# playlist_loop items are hashrefs ({url, title, ...}).
-			$cur = ref($item) eq 'HASH' ? ($item->{url} || undef) : $item;
-		}
-	}
-	# Root-cause diagnostic: what the status query really returned on this
-	# LMS (playlist_loop may be absent from execute() responses).
-	my @keys = ($titles && ref($titles) eq 'HASH') ? sort keys %$titles : ('<' . (ref($titles) || 'undef') . '>');
-	$log->info("[diag] capture status keys: " . join(',', @keys));
-	# Fallback: the playlist API (same source restore() trusts) when
-	# playlist_loop did not arrive.
-	if (!defined $cur) {
-		$cur = eval { Slim::Player::Playlist::url($client) } || undef;
-		my $cnt = eval { Slim::Player::Playlist::count($client) } || 0;
-		$itemCount = $cnt if $cnt;
-		$log->info("[diag] capture fallback: url=" . ($cur || '(none)') . " count=$cnt");
-	}
+	# LMS 9.0.3 Request::getResult takes a key. '-' selects just the
+	# current row; the full playlist is copied below, without a 100-row cap.
+	my $status = $client->execute(['status', '-', 1, 'tags:u']);
+	$status = $status->getResults() if $status && ref($status) ne 'HASH';
+	return unless ref($status) eq 'HASH';
+	my $index = $status->{playlist_cur_index} // 0;
+	my $time = $status->{time} // 0;
+	my $paused = ($status->{mode} || '') eq 'pause' ? 1 : 0;
+	my $shuffle = $status->{'playlist shuffle'} // 0;
+	my $repeat = $status->{'playlist repeat'} // 0;
+	my @items = @{Slim::Player::Playlist::playList($client)};
+	my @order = @{Slim::Player::Playlist::shuffleList($client)};
+	my $itemCount = scalar @items;
+	my $cur = Slim::Player::Playlist::url($client);
 
 	my $snap = {
 		session    => ++$sessionSeq,
 		url        => $cur,
+		items      => \@items,
+		order      => \@order,
 		index      => $index,
 		time       => $time,
 		paused     => $paused,
@@ -142,44 +108,48 @@ sub describe {
 }
 
 sub restore {
-	my ($client) = @_;
+	my ($client, $expected) = @_;
 	return 0 unless $client;
-
-	my $id  = $client->id;
-	my $snap = delete $snapshots{$id};
-	return 0 unless $snap && $snap->{has_item} && $snap->{url};
-
-	# Never restore our own released handles.
-	if ($snap->{url} =~ m{^yc://}) {
-		$log->info("SNAPSHOT_DISCARDED for $id: yc:// snapshot (released handle)");
+	my $id = $client->id;
+	my $s = delete $snapshots{$id};
+	return 0 unless $s && $s->{has_item} && $s->{url};
+	my $cur = Slim::Player::Playlist::url($client) || '';
+	if (!$expected || $cur ne $expected || !$client->isStopped()
+			|| Slim::Player::Playlist::count($client) != 1
+			|| grep { (ref($_) ? $_->url : $_) =~ m{^yc://} } @{$s->{items}}) {
+		$log->info("SNAPSHOT_DISCARDED for $id: queue changed or expired");
 		return 0;
 	}
 
-	# Restore is allowed only when the queue is still ours (our yc:// item
-	# about to be released) or empty. A newer local user choice wins.
-	my $cur = eval { Slim::Player::Playlist::url($client) } || '';
-	my $allowed = ($cur eq '') || ($cur =~ m{^yc://}) || ($cur eq $snap->{url});
-	if (!$allowed) {
-		$log->info("SNAPSHOT_DISCARDED for $id: user started something else (current is not ours)");
-		return 0;
+	# Same representation as LMS Playlist::copyPlaylist. Do not replay URLs
+	# through playlist add/play (asynchronous plugins, possible autostart).
+	my $ctl = $client->controller;
+	Slim::Player::Playlist::shuffle($client, $s->{shuffle});
+	Slim::Player::Playlist::repeat($client, $s->{repeat});
+	@{Slim::Player::Playlist::playList($client)} = @{$s->{items}};
+	@{Slim::Player::Playlist::shuffleList($client)} = @{$s->{order}};
+	$ctl->resetSongqueue($s->{index});
+	Slim::Player::Playlist::refreshPlaylist($client, $s->{index});
+
+	# LMS 9.0.3 ignores pause/time on STOPPED. Restore its normal PAUSED-IDLE
+	# state for seekable local files only. _JumpOrResume reopens at resumeTime
+	# on an explicit user Play. No player command, stream or fade timer here.
+	# For a remote or unknown handler leave the selection stopped: its URI
+	# may require a fresh asynchronous getNextTrack before it can be opened.
+	if ($s->{url} =~ m{^file://} && $ctl->playingSong && $ctl->isStopped
+			&& $ctl->can('_setPlayingState') && $ctl->can('PAUSED')
+			&& exists $ctl->{resumeTime} && !$ctl->{streamingState}) {
+		$ctl->{resumeTime} = 0 + $s->{time};
+		$ctl->_setPlayingState(Slim::Player::StreamingController::PAUSED());
 	}
-
-	# Rebuild the original item WITHOUT autostart: load, seek, pause.
-	# The pause lands before the stream opens, so LMS resets it to play;
-	# re-apply a couple of times until it sticks (one-shot timers).
-	$client->execute(['playlist', 'clear']);
-	$client->execute(['playlist', 'play', $snap->{url}]);
-	$client->execute(['time', $snap->{time}]) if $snap->{time};
-	$client->execute(['pause', '1']);
-	Slim::Utils::Timers::setTimer(undef, time() + 1.2,
-		sub { $client->execute(['pause', '1']) if $client });
-	Slim::Utils::Timers::setTimer(undef, time() + 2.8,
-		sub { $client->execute(['pause', '1']) if $client });
-	$client->execute(['playlist', 'shuffle', 0]) if !$snap->{shuffle};
-	$client->execute(['playlist', 'repeat', 0]) if !$snap->{repeat};
-
-	$log->info("SNAPSHOT_RESTORED for $id (paused, no autostart)");
+	$log->info("SNAPSHOT_RESTORED session=$s->{session} items=$s->{item_count} " .
+		"index=$s->{index} pos=$s->{time} paused=" . ($client->isPaused ? 1 : 0) . " no autostart");
 	return 1;
+}
+
+sub discard_id {
+	my ($id) = @_;
+	delete $snapshots{$id} if $id;
 }
 
 sub discard {

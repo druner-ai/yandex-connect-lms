@@ -54,10 +54,12 @@ sub new {
 	my $url   = $track ? $track->url : '';
 	my $resolved = Plugins::YandexConnect::Controller::resolve_opaque($url);
 	if (!$resolved) {
-		$log->warn("ProtocolHandler::new: cannot resolve [$url], stream open will fail");
+		$log->warn("ProtocolHandler::new: cannot resolve queue item, stream open will fail");
 		return undef;
 	}
 
+	my $seek = $song->seekdata() || {};
+	$log->info('RELAY_OPEN codec=' . $resolved->{codec} . ' offset=' . ($seek->{sourceStreamOffset} || 0));
 	$args->{url} = $resolved->{stream_url};
 	return $class->SUPER::new($args);
 }
@@ -67,7 +69,7 @@ sub scanUrl {
 	# yc:// items are opaque references, not scannable folders. Hand the
 	# already-queued track back so Song::getNextSong proceeds to
 	# getNextTrack (same pattern as YandexMusicLMS scanUrl).
-	$log->info("scanUrl $url (pass-through)");
+	$log->info("scanUrl (pass-through)");
 	if ($args && $args->{cb}) {
 		my $track = $args->{song} ? $args->{song}->currentTrack() : undef;
 		$args->{cb}->($track);
@@ -97,11 +99,11 @@ sub getNextTrack {
 
 	my $track = $song->currentTrack();
 	my $url   = $track ? $track->url : '';
-	$log->info("getNextTrack: resolving $url");
+	$log->info("getNextTrack: resolving item");
 
 	my $resolved = Plugins::YandexConnect::Controller::resolve_opaque($url);
 	if (!$resolved) {
-		$log->error("getNextTrack: unknown or stale opaque reference $url");
+		$log->error("getNextTrack: unknown or stale opaque reference");
 		$errorCb->('PROBLEM_OPENING_REMOTE_URL') if $errorCb;
 		return;
 	}
@@ -133,7 +135,7 @@ sub getNextTrack {
 	# RESOLVED: the logical URI now has a physical stream URL.
 	Plugins::YandexConnect::Controller::on_resolved($url, $resolved->{stream_url});
 
-	$log->info("getNextTrack: $url -> " . $resolved->{stream_url});
+	$log->info("getNextTrack: resolved codec=" . ($resolved->{codec} || '?'));
 	$successCb->();
 }
 
@@ -183,7 +185,9 @@ sub getMetadataFor {
 	my ($class, $client, $url) = @_;
 
 	my $resolved = Plugins::YandexConnect::Controller::resolve_opaque($url);
-	return undef unless $resolved;
+	# Queries::statusQuery dclones this even for a released, stopped item.
+	# Metadata must be a reference; never revive an expired playback handle.
+	return {} unless $resolved;
 
 	return {
 		type     => 'track',
