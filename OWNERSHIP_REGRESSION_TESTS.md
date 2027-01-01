@@ -24,18 +24,21 @@ fixture_realtime=1, 20с на трек). Все события Ynison — син
 | T06 | Наш B играет; Web UI запускает D | **PASS** | ownership освобождён, D не остановлен |
 | T07 | После D приходит старый active=0 | **PASS** | D продолжает играть |
 | T08 | После D приходит старая пауза Ynison | **PASS** | D не тронут (`pause mirror skipped`) |
-| T09 | active=1 до появления плеера; rebind применяет | TBD | финальный прогон в работе |
-| T10 | active=1 → active=0 → плеер появился | TBD | финальный прогон в работе |
-| T11 | Snapshot исходной очереди при A→B→C | TBD | финальный прогон в работе |
-| T12 | Restore после сессии | TBD | финальный прогон в работе |
-| T13 | Restore не затирает новый выбор D | TBD | финальный прогон в работе |
-| T14 | Progress reporting (живой путь) | TBD | финальный прогон в работе |
-| T15 | Natural EOF ≠ manual stop | TBD | финальный прогон в работе |
-| T16 | Команда на PLAYER_02 при configured PLAYER_01 | TBD | финальный прогон в работе |
-| T17 | Потеря Ynison | TBD | финальный прогон в работе |
-| T18 | Одинаковые track_id, разные queue_index | TBD | финальный прогон в работе |
-| T19 | Восстановление после FAILED | TBD | финальный прогон в работе |
-| T20 | Полный сценарий A→B→C→Pause→Resume→D→E | TBD | финальный прогон в работе |
+| T09 | active=1 до появления плеера; rebind применяет | **PASS** | OWNED после rebind |
+| T10 | active=1 → active=0 → плеер появился | **PASS** | UNBOUND plays=0 (нет автозапуска) |
+| T11 | Snapshot исходной очереди при A→B→C | **PASS** | sess1=9 sess2=9, items=1 idx=0 pos=0→0 |
+| T12 | Restore после сессии | **PASS** | mode=pause (без автозапуска) |
+| T13 | Restore не затирает новый выбор D | **PASS** | restored=0 |
+| T14 | Progress reporting (живой путь) | **PASS** | growth 27.1с/29с rate=1.00x, пауза 0 роста |
+| T15 | Natural EOF ≠ manual stop | **PASS** | ENDED=1 manual=0 (60-с фикстура) |
+| T16 | Команда на PLAYER_02 при configured PLAYER_01 | **PASS** | DEVICE_MISMATCH → UNBOUND |
+| T17 | Потеря Ynison | **PASS** | NOT_READY, очередь не тронута |
+| T18 | Одинаковые track_id, разные queue_index | **PASS** | re-dispatch 300:1 |
+| T19 | Восстановление после FAILED | **PASS** | OWNED после recovery |
+| T20 | Матрица pause/resume (6 последовательностей) | **PASS** | S1–S6 все зелёные |
+| T21 | Точность подавления (4 случая) | **PASS** | C1–C4 все зелёные |
+| T22 | Цепочка отчёта Controller→IPC→transport | **PASS** | progress_ms=237 duration_ms=60000 |
+| T23 | Тот же B после перехвата; stale-кадры | **PASS** | dispatches+0 |
 
 ---
 

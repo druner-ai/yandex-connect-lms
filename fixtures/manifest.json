@@ -1,7 +1,7 @@
 {
   "queue": [
-    {"id": "q1", "path": "audio/t16.flac", "codec": "flac", "rate_hz": 44100, "bits": 16, "channels": 2, "duration_ms": 20000, "title": "Fixture 16/44.1", "artist": "Self Test", "album": "Fixtures"},
-    {"id": "q2", "path": "audio/t24.flac", "codec": "flac", "rate_hz": 96000, "bits": 24, "channels": 2, "duration_ms": 20000, "title": "Fixture 24/96", "artist": "Self Test", "album": "Fixtures"},
-    {"id": "q3", "path": "audio/tmp3.mp3", "codec": "mp3", "rate_hz": 44100, "bits": 0, "channels": 2, "duration_ms": 20000, "title": "Fixture MP3 320", "artist": "Self Test", "album": "Fixtures"}
+    {"id": "q1", "path": "audio/t60a.flac", "codec": "flac", "rate_hz": 44100, "bits": 16, "channels": 2, "duration_ms": 60000, "title": "Fixture 60s A (C5 sine)", "artist": "Self Test", "album": "Fixtures"},
+    {"id": "q2", "path": "audio/t60b.flac", "codec": "flac", "rate_hz": 44100, "bits": 16, "channels": 2, "duration_ms": 60000, "title": "Fixture 60s B (G4 sine)", "artist": "Self Test", "album": "Fixtures"},
+    {"id": "q3", "path": "audio/t60c.mp3", "codec": "mp3", "rate_hz": 44100, "bits": 0, "channels": 2, "duration_ms": 60000, "title": "Fixture 60s C (E5 sine MP3)", "artist": "Self Test", "album": "Fixtures"}
   ]
 }

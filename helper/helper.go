@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"sync"
 	"time"
 )
@@ -314,24 +315,66 @@ func (h *helper) cmdDisconnect(req *request) {
 
 // cmdYnisonReport pushes our local playback status to Ynison (player role).
 func (h *helper) cmdYnisonReport(req *request) {
-	var d struct {
-		Paused     bool  `json:"paused"`
-		ProgressMS int64 `json:"progress_ms"`
-		DurationMS int64 `json:"duration_ms"`
+	// The Perl side (JSON::XS) may encode the int64 fields as JSON
+	// STRINGS ("60000"); a typed int64 target then fails the unmarshal
+	// and silently zeros the whole struct (observed on the stand).
+	// Parse field-by-field, accepting number-or-string.
+	var raw map[string]json.RawMessage
+	_ = json.Unmarshal(req.Data, &raw)
+	parseInt64 := func(key string) int64 {
+		raw, ok := raw[key]
+		if !ok {
+			return 0
+		}
+		var n int64
+		if err := json.Unmarshal(raw, &n); err != nil {
+			var s string
+			if err2 := json.Unmarshal(raw, &s); err2 != nil {
+				return 0
+			}
+			v, err3 := strconv.ParseInt(s, 10, 64)
+			if err3 != nil {
+				return 0
+			}
+			return v
+		}
+		return n
 	}
-	json.Unmarshal(req.Data, &d)
+	var pausedN int
+	_ = json.Unmarshal(raw["paused"], &pausedN)
+	paused := pausedN != 0
+	progressMS := parseInt64("progress_ms")
+	durationMS := parseInt64("duration_ms")
 	h.mu.Lock()
 	yn := h.ynison
 	deviceID := h.deviceID
 	h.mu.Unlock()
 	if yn == nil {
+		// 0.0.25: on the fixture stand there is no live Ynison channel —
+		// simulate the transport stage with a mock write so the T22 chain
+		// (Controller -> IPC -> Helper -> transport) is observable end to
+		// end. The release/live path is unchanged (AUTH_REQUIRED).
+		if h.mode() == "fixture" {
+			fmt.Fprintf(os.Stderr,
+				"[fixture-mock-transport] ynison.report received paused=%v progress_ms=%d duration_ms=%d -> mock WS write OK\n",
+				paused, progressMS, durationMS)
+			h.sendEvent("ynison_report_transport", map[string]any{
+				"paused":      paused,
+				"progress_ms": progressMS,
+				"duration_ms": durationMS,
+				"transport":   "fixture-mock",
+				"raw":         string(req.Data),
+			})
+			h.sendResponse(req, true, map[string]any{"ok": true, "transport": "fixture-mock"}, nil)
+			return
+		}
 		h.sendResponse(req, false, nil, &ipcError{Code: "AUTH_REQUIRED"})
 		return
 	}
 	st := &ynisonStatus{
-		ProgressMS:    fmt.Sprintf("%d", d.ProgressMS),
-		DurationMS:    fmt.Sprintf("%d", d.DurationMS),
-		Paused:        d.Paused,
+		ProgressMS:    fmt.Sprintf("%d", progressMS),
+		DurationMS:    fmt.Sprintf("%d", durationMS),
+		Paused:        paused,
 		PlaybackSpeed: 1,
 	}
 	if err := yn.send(ynisonStatusRequest(deviceID, st)); err != nil {

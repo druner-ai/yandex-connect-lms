@@ -35,6 +35,7 @@ ZIP_FILES := install.xml \
 
 # Diagnostic-only additions: fixture manifest + self-generated test signals.
 ZIP_FILES_DIAG := fixtures/manifest.json \
+	fixtures/audio/t60a.flac fixtures/audio/t60b.flac fixtures/audio/t60c.mp3 \
 	fixtures/audio/t16.flac fixtures/audio/t24.flac fixtures/audio/tmp3.mp3
 
 .PHONY: helper test package repo verify clean

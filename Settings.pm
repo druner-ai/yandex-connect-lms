@@ -104,6 +104,9 @@ sub handler {
 			} elsif ($action eq 'reset') {
 				Plugins::YandexConnect::Controller::test_reset();
 				$paramRef->{'env_check_result'} = 'test_reset: done';
+			} elsif ($action eq 'client_new') {
+				Plugins::YandexConnect::Controller::test_client_new();
+				$paramRef->{'env_check_result'} = 'test_client_new: done';
 			} elsif ($action eq 'snapshot') {
 				my $playerId = $prefs->get('player_id') || '';
 				my $player = $playerId ? Slim::Player::Client::getClient($playerId) : undef;

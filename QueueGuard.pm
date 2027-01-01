@@ -19,6 +19,7 @@ use strict;
 use warnings;
 
 use Slim::Utils::Log;
+use Slim::Utils::Timers;
 use Slim::Player::Playlist;
 
 my $log = Slim::Utils::Log->addLogCategory({
@@ -27,7 +28,8 @@ my $log = Slim::Utils::Log->addLogCategory({
 	'description'  => 'PLUGIN_YANDEXCONNECT',
 });
 
-my %snapshots;   # player_id -> snapshot
+my %snapshots;    # player_id -> snapshot
+my $sessionSeq = 0;   # snapshot session counter (diagnostics)
 
 sub capture {
 	my ($client) = @_;
@@ -37,7 +39,12 @@ sub capture {
 	return $snapshots{$client->id} if $snapshots{$client->id};
 
 	my $id = $client->id;
+	# execute() returns the Slim::Control::Request OBJECT — the result
+	# hash lives behind getResult(). Hash access on the object yields
+	# nothing (observed: items=0 / empty captures on the real LMS).
 	my $status = $client->execute(['status', 0, 100]);
+	$status = $status->getResult() if $status && ref($status) && eval { $status->can('getResult') };
+	$status = {} unless $status && ref($status) eq 'HASH';
 
 	# 'status' response: playlist_loop entries + 'playlist index',
 	# 'time', 'mode' (paused), 'playlist shuffle'/'playlist repeat'.
@@ -51,30 +58,54 @@ sub capture {
 	}
 
 	# Current URL: ask the player for its current playlist item.
+	my $itemCount = 0;
 	my $titles = $client->execute(['status', 0, 100]);
+	$titles = $titles->getResult() if $titles && ref($titles) && eval { $titles->can('getResult') };
+	$titles = {} unless $titles && ref($titles) eq 'HASH';
 	if ($titles && ref($titles) eq 'HASH' && ref($titles->{'playlist_loop'}) eq 'ARRAY') {
-		my $n = scalar @{$titles->{'playlist_loop'}};
-		if ($n) {
+		$itemCount = scalar @{$titles->{'playlist_loop'}};
+		if ($itemCount) {
 			$index = $titles->{'playlist index'} // $index;
+			$index = 0 if $index < 0 || $index >= $itemCount;
 			my $item = $titles->{'playlist_loop'}->[$index];
 			# playlist_loop items are hashrefs ({url, title, ...}).
 			$cur = ref($item) eq 'HASH' ? ($item->{url} || undef) : $item;
 		}
 	}
+	# Root-cause diagnostic: what the status query really returned on this
+	# LMS (playlist_loop may be absent from execute() responses).
+	my @keys = ($titles && ref($titles) eq 'HASH') ? sort keys %$titles : ('<' . (ref($titles) || 'undef') . '>');
+	$log->info("[diag] capture status keys: " . join(',', @keys));
+	# Fallback: the playlist API (same source restore() trusts) when
+	# playlist_loop did not arrive.
+	if (!defined $cur) {
+		$cur = eval { Slim::Player::Playlist::url($client) } || undef;
+		my $cnt = eval { Slim::Player::Playlist::count($client) } || 0;
+		$itemCount = $cnt if $cnt;
+		$log->info("[diag] capture fallback: url=" . ($cur || '(none)') . " count=$cnt");
+	}
 
 	my $snap = {
-		url      => $cur,
-		index    => $index,
-		time     => $time,
-		paused   => $paused,
-		shuffle  => $shuffle,
-		repeat   => $repeat,
-		has_item => defined $cur ? 1 : 0,
-		at       => time(),
+		session    => ++$sessionSeq,
+		url        => $cur,
+		index      => $index,
+		time       => $time,
+		paused     => $paused,
+		shuffle    => $shuffle,
+		repeat     => $repeat,
+		item_count => $itemCount,
+		has_item   => defined $cur ? 1 : 0,
+		at         => time(),
 	};
 	$snapshots{$id} = $snap;
 
-	$log->info("SNAPSHOT_CAPTURED for $id: " . ($snap->{url} || '(empty)'));
+	if ($snap->{has_item}) {
+		$log->info("SNAPSHOT_CAPTURED session=$snap->{session} player=$id " .
+			"items=$snap->{item_count} index=$snap->{index} pos=$snap->{time} paused=$snap->{paused}");
+	} else {
+		$log->info("SNAPSHOT_CAPTURED_EMPTY session=$snap->{session} player=$id items=$snap->{item_count} " .
+			"(queue empty at capture)");
+	}
 	return $snap;
 }
 
@@ -96,15 +127,17 @@ sub describe {
 	my $u = $s->{url} || '';
 	$u =~ s{^(\w+://[^/]+/).*}{$1<...>} if $u =~ m{^https?://};
 	return {
-		exists   => 1,
-		protocol => ($u =~ m{^(yc|yandexmusic|qobuz|file|http)s?://}) ? $1 : ($u ne '' ? 'other' : 'empty'),
-		index    => $s->{index},
-		time     => $s->{time},
-		paused   => $s->{paused},
-		shuffle  => $s->{shuffle},
-		repeat   => $s->{repeat},
-		has_item => $s->{has_item},
-		age      => time() - $s->{at},
+		exists    => 1,
+		session   => int($s->{session} || 0),
+		protocol  => ($u =~ m{^(yc|yandexmusic|qobuz|file|http)s?://}) ? $1 : ($u ne '' ? 'other' : 'empty'),
+		item_count => int($s->{item_count} || 0),
+		index     => int($s->{index} || 0),
+		time      => 0 + ($s->{time} || 0),
+		paused    => int($s->{paused} || 0),
+		shuffle   => int($s->{shuffle} || 0),
+		repeat    => int($s->{repeat} || 0),
+		has_item  => int($s->{has_item} || 0),
+		age       => int(time() - $s->{at}),
 	};
 }
 
@@ -132,10 +165,16 @@ sub restore {
 	}
 
 	# Rebuild the original item WITHOUT autostart: load, seek, pause.
+	# The pause lands before the stream opens, so LMS resets it to play;
+	# re-apply a couple of times until it sticks (one-shot timers).
 	$client->execute(['playlist', 'clear']);
 	$client->execute(['playlist', 'play', $snap->{url}]);
 	$client->execute(['time', $snap->{time}]) if $snap->{time};
 	$client->execute(['pause', '1']);
+	Slim::Utils::Timers::setTimer(undef, time() + 1.2,
+		sub { $client->execute(['pause', '1']) if $client });
+	Slim::Utils::Timers::setTimer(undef, time() + 2.8,
+		sub { $client->execute(['pause', '1']) if $client });
 	$client->execute(['playlist', 'shuffle', 0]) if !$snap->{shuffle};
 	$client->execute(['playlist', 'repeat', 0]) if !$snap->{repeat};
 

@@ -374,7 +374,7 @@ sub _event {
 		Plugins::YandexConnect::Controller::on_stream_event($msg)
 			if defined &Plugins::YandexConnect::Controller::on_stream_event;
 	} elsif ($op eq 'snapshot' || $op eq 'connection' || $op eq 'auth_changed' || $op eq 'stream_error' || $op eq 'format'
-		|| $op eq 'account_info' || $op eq 'ready' || $op =~ /^ynison_/) {
+		|| $op eq 'account_info' || $op eq 'ready' || $op =~ /^ynison_/ || $op =~ /^test_/) {
 		# Forward provider/ynison events to the controller (P0-B1+).
 		Plugins::YandexConnect::Controller::on_helper_event($msg) if defined &Plugins::YandexConnect::Controller::on_helper_event;
 	}
@@ -392,6 +392,11 @@ sub _rpc {
 	unless ($helperPID && $helperIN) {
 		$cb->(undef, { code => 'HELPER_NOT_RUNNING' });
 		return;
+	}
+	# Forensics: who asked for this op (the ynison_state replay mystery).
+	if ($op eq 'resync' || $op eq 'ynison.state' || $op eq 'ynison.report') {
+		my @c = caller(1) ? caller(1) : caller(0);
+		$log->info("[diag] rpc op=$op from=" . ($c[3] || '?') . ':' . ($c[2] || '?'));
 	}
 	$requestSeq++;
 	my $id = 'p' . $requestSeq;
