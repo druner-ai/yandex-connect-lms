@@ -41,7 +41,8 @@ use Time::HiRes qw(time);
 
 use vars qw($helperPath $helperPID $helperIN $helperOUT $pending $requestSeq
 	$prefs $log $version $status $crashTimes $epoch $helperPort $pluginDir
-	$readerArmed $reapArmed $writerArmed $readBuf $writeBuf $writeDropped);
+	$readerArmed $reapArmed $writerArmed $readBuf $writeBuf $writeDropped
+	$helperMode);
 
 my $PROTO_VERSION = 1;
 my $MAX_WRITE_BUF = 1_048_576;   # 1 MiB pending outbound -> helper unresponsive
@@ -162,6 +163,7 @@ sub _spawn {
 		}
 		$status = 'running';
 		my $mode = $res->{mode} || '?';
+		$helperMode = $mode;
 		if ($mode eq 'fixture_error') {
 			my $fe = $res->{fixture_error} || {};
 			$status = 'fixture_error: ' . ($fe->{code} || 'unknown');
@@ -372,7 +374,7 @@ sub _event {
 		Plugins::YandexConnect::Controller::on_stream_event($msg)
 			if defined &Plugins::YandexConnect::Controller::on_stream_event;
 	} elsif ($op eq 'snapshot' || $op eq 'connection' || $op eq 'auth_changed' || $op eq 'stream_error' || $op eq 'format'
-		|| $op eq 'ready' || $op =~ /^ynison_/) {
+		|| $op eq 'account_info' || $op eq 'ready' || $op =~ /^ynison_/) {
 		# Forward provider/ynison events to the controller (P0-B1+).
 		Plugins::YandexConnect::Controller::on_helper_event($msg) if defined &Plugins::YandexConnect::Controller::on_helper_event;
 	}
@@ -504,6 +506,10 @@ sub helper_version {
 
 sub status_text {
 	return $status || 'unknown';
+}
+
+sub helper_mode {
+	return $helperMode || '';
 }
 
 sub helper_addr {

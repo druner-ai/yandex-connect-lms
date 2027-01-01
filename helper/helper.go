@@ -30,6 +30,8 @@ type helper struct {
 	deviceID   string
 	quality    string
 
+	lastState map[string]any // last compact ynison_state payload (resync re-emit)
+
 	fixture      *fixtureServer
 	fixtureErr   string // "" | FIXTURE_* code
 	fixtureError string // human detail for fixtureErr
@@ -432,11 +434,25 @@ func (h *helper) onYnisonState(st *ynisonStateFrame) {
 		}
 	}
 	data["queue_len"] = len(q.PlayableList)
+	data["queue_index"] = q.CurrentPlayableIdx
+	h.mu.Lock()
+	h.lastState = data
+	h.mu.Unlock()
 	h.sendEvent("ynison_state", data)
 }
 
 func (h *helper) cmdResync(req *request) {
 	h.emitSnapshot()
+	// Re-emit the last known Ynison state so the plugin can re-validate
+	// after a rebind (player appeared in LMS) without waiting for the
+	// next server frame. None in fixture mode — the plugin keeps its own
+	// pending latch there.
+	h.mu.Lock()
+	ls := h.lastState
+	h.mu.Unlock()
+	if ls != nil {
+		h.sendEvent("ynison_state", ls)
+	}
 	h.sendResponse(req, true, map[string]any{"ok": true}, nil)
 }
 
@@ -482,31 +498,40 @@ func (h *helper) cmdPrepare(req *request) {
 		fixtureMode := h.fixture != nil
 		h.mu.Unlock()
 		if fixtureMode {
-			h.sendResponse(req, false, nil, &ipcError{Code: "PROVIDER_LIVE_IN_FIXTURE_MODE",
-				Detail: "fixture mode does not resolve real tracks"})
-			return
-		}
-		if h.ynison == nil {
-			if tok := h.loadTokens(); tok != nil {
-				h.armYnison(tok)
+			// 0.0.25: fixture stand must exercise the LIVE Controller path
+			// (ynison_state -> _play_ynison_track -> prepare(track_id)).
+			// Content acquisition differs (fixture), LMS management does
+			// not: map the numeric track_id onto a deterministic fixture
+			// item. "0" stays a deliberate FAIL for recovery tests.
+			if !isDigits(d.TrackID) || d.TrackID == "0" {
+				h.sendResponse(req, false, nil, &ipcError{Code: "FIXTURE_TRACK_NOT_FOUND",
+					Detail: "fixture stand: no fixture for track_id " + d.TrackID})
+				return
 			}
-		}
-		if h.ynison == nil {
-			h.sendResponse(req, false, nil, &ipcError{Code: "AUTH_REQUIRED", Detail: "no Yandex token"})
+			d.Item = fixtureItemForTrackID(d.TrackID)
+		} else {
+			if h.ynison == nil {
+				if tok := h.loadTokens(); tok != nil {
+					h.armYnison(tok)
+				}
+			}
+			if h.ynison == nil {
+				h.sendResponse(req, false, nil, &ipcError{Code: "AUTH_REQUIRED", Detail: "no Yandex token"})
+				return
+			}
+			pl, handle, err := h.live.prepare(d.TrackID, d.Title, d.DurationMS)
+			if err != nil {
+				h.sendResponse(req, false, nil, &ipcError{Code: "TRACK_RESOLVE_FAILED", Detail: err.Error()})
+				return
+			}
+			h.sendResponse(req, true, map[string]any{
+				"handle": handle, "codec": pl.codec, "title": pl.title,
+				"size": pl.size, "seekable": true, "track_id": d.TrackID,
+				// rate_hz/bits/channels are not advertised by file-info: UNKNOWN
+				"rate_hz": 0, "bits": 0, "channels": 0, "duration_ms": d.DurationMS,
+			}, nil)
 			return
 		}
-		pl, handle, err := h.live.prepare(d.TrackID, d.Title, d.DurationMS)
-		if err != nil {
-			h.sendResponse(req, false, nil, &ipcError{Code: "TRACK_RESOLVE_FAILED", Detail: err.Error()})
-			return
-		}
-		h.sendResponse(req, true, map[string]any{
-			"handle": handle, "codec": pl.codec, "title": pl.title,
-			"size": pl.size, "seekable": true, "track_id": d.TrackID,
-			// rate_hz/bits/channels are not advertised by file-info: UNKNOWN
-			"rate_hz": 0, "bits": 0, "channels": 0, "duration_ms": d.DurationMS,
-		}, nil)
-		return
 	}
 
 	// Fixture path (unchanged).

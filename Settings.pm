@@ -15,7 +15,9 @@ use Slim::Utils::Log;
 
 use Plugins::YandexConnect::Supervisor;
 use Plugins::YandexConnect::Controller;
+use Plugins::YandexConnect::QueueGuard;
 use Slim::Player::Client;
+use JSON::XS ();
 
 my $log = Slim::Utils::Log->addLogCategory({
 	'category'     => 'plugin.yandexconnect',
@@ -69,6 +71,48 @@ sub handler {
 	if ($paramRef->{'release_player'}) {
 		$prefs->set('player_id', '');
 		$paramRef->{'env_check_result'} = 'player released';
+	}
+
+	# ---- test hooks (0.0.25) --------------------------------------------------
+	# Synthetic Ynison/helper events through the REAL Controller path, and
+	# introspection of the ownership machinery. ONLY active when the helper
+	# runs in fixture mode (diagnostic zip / isolated stand) — the release
+	# build on a live Daphile refuses every action here.
+	if ($paramRef->{'test_action'}) {
+		my $mode = Plugins::YandexConnect::Supervisor::helper_mode() || '';
+		if ($mode ne 'fixture') {
+			$paramRef->{'env_check_result'} = 'TEST_HOOK_DISABLED (mode=' . $mode . ')';
+		} else {
+			my $action = $paramRef->{'test_action'};
+			if ($action eq 'state') {
+				my $frame = eval { JSON::XS->new->utf8->decode($paramRef->{'test_frame'} || '{}') };
+				if (!$frame || ref($frame) ne 'HASH') {
+					$paramRef->{'env_check_result'} = 'test_state: BAD_FRAME';
+				} else {
+					Plugins::YandexConnect::Controller::on_helper_event({ op => 'ynison_state', data => $frame });
+					$paramRef->{'env_check_result'} = 'test_state: injected';
+				}
+			} elsif ($action eq 'event') {
+				my $op  = $paramRef->{'test_op'} || '';
+				my $data = eval { JSON::XS->new->utf8->decode($paramRef->{'test_data'} || '{}') };
+				$data = {} if !$data || ref($data) ne 'HASH';
+				Plugins::YandexConnect::Controller::on_helper_event({ op => $op, data => $data });
+				$paramRef->{'env_check_result'} = "test_event: injected op=$op";
+			} elsif ($action eq 'status') {
+				$paramRef->{'env_check_result'} = 'test_status: ' .
+					JSON::XS->new->utf8->encode(Plugins::YandexConnect::Controller::diag_state());
+			} elsif ($action eq 'reset') {
+				Plugins::YandexConnect::Controller::test_reset();
+				$paramRef->{'env_check_result'} = 'test_reset: done';
+			} elsif ($action eq 'snapshot') {
+				my $playerId = $prefs->get('player_id') || '';
+				my $player = $playerId ? Slim::Player::Client::getClient($playerId) : undef;
+				my $snap = $player ? Plugins::YandexConnect::QueueGuard::describe($player) : { exists => 0, reason => 'no player' };
+				$paramRef->{'env_check_result'} = 'test_snapshot: ' . JSON::XS->new->utf8->encode($snap);
+			} else {
+				$paramRef->{'env_check_result'} = 'test_action: UNKNOWN';
+			}
+		}
 	}
 
 	if ($paramRef->{'play_fixture'}) {

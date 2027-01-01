@@ -48,6 +48,36 @@ type fixtureError struct {
 
 func (e *fixtureError) Error() string { return e.Code + ": " + e.Detail }
 
+// isDigits reports whether s is a non-empty string of decimal digits.
+func isDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, c := range s {
+		if c < '0' || c > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// fixtureItemForTrackID maps a numeric track_id onto a deterministic
+// fixture item (q1..q3) so the fixture stand can exercise the live
+// Controller path. "0" is reserved as a deliberate FAIL (never mapped).
+func fixtureItemForTrackID(trackID string) string {
+	var n int64
+	for _, c := range trackID {
+		n = n*10 + int64(c-'0')
+	}
+	switch n % 3 {
+	case 0:
+		return "q1"
+	case 1:
+		return "q2"
+	}
+	return "q3"
+}
+
 type fixtureServer struct {
 	mu       sync.Mutex
 	rev      string

@@ -2,30 +2,42 @@ package Plugins::YandexConnect::Controller;
 
 # Single owner of the state machine and LMS commands (SPEC v2 §5).
 #
+# 0.0.25 — Playback Ownership & State Synchronization (review directive):
+#  - explicit OWNERSHIP state machine: UNBOUND | IDLE | CLAIM_PENDING |
+#    OWNED | FOREIGN_SOURCE | RELEASING | FAILED. OWNED is confirmed
+#    only against the ACTUAL current item of the LMS player.
+#  - the configured player (pref player_id) is the ONLY source of the
+#    physical player choice; $watchClientId never overrides it.
+#  - latest-wins playable semantics: desired playable tracked by
+#    (playable_id, queue_index); in-flight prepares are invalidated by
+#    generation bumps; late callbacks are dropped (STALE_CALLBACK_DROPPED).
+#  - pending latch: when no player is bound, the last active frame is
+#    latched and re-applied only after a rebind with freshness/validity
+#    checks — never blindly.
+#  - ownership-gated commands: stop/pause/resume/seek/restore are issued
+#    only when the current LMS item is ours; foreign sources are never
+#    stopped. After FAILED/ENDED/manual stop ownership is cleared.
+#  - queue guard: the ORIGINAL queue is snapshotted ONCE per ownership
+#    session; restore loads it paused (no autostart) and never over a
+#    newer local user choice.
+#  - unified dispatch: play_item (fixture/legacy) and _play_ynison_track
+#    (live) differ only in content acquisition and share _launch_prepared.
+#
 # Diagnostic events (P0-C): PREPARED, DISPATCHED, ENQUEUED, RESOLVED,
 # STREAM_OPENED, STREAMING, PLAYING, PAUSED, ENDED, FAILED.
-#
-# Semantics (per owner's directives):
-#  - RESOLVED      logical URI -> physical stream URL (in getNextTrack)
-#  - STREAM_OPENED a real HTTP GET for the stream was confirmed by the
-#                  helper origin (HEAD and scanner probes never count)
-#  - STREAMING     actual audio bytes transferred (helper stream_progress)
-#  - PLAYING       LMS reports playing for OUR item AND playback
-#                  position advances between polls
-#  - PAUSED        LMS reports pause while our item is current
-#  - ENDED         natural EOF: was PLAYING/STREAMING, then player stopped
-#                  at/past the end of the item
-#  - FAILED        any terminal error (prepare, resolve, timeout)
-#
-# LMS is asynchronous: events are emitted as observed, never forced into
-# a hard sequence. Every event carries item, epoch, generation. "started"
-# is logged only on the PLAYING confirmation.
+# Semantics unchanged from the P0-C definitions; "started" is logged only
+# on the PLAYING confirmation for OUR item.
 
 use strict;
 use warnings;
 
 use Slim::Utils::Log;
 use Slim::Utils::Prefs;
+use Slim::Utils::Timers;
+use Slim::Control::Request;
+use Slim::Player::Client;
+use Slim::Player::Playlist;
+use Time::HiRes qw(time);
 
 use Plugins::YandexConnect::Supervisor;
 use Plugins::YandexConnect::QueueGuard;
@@ -38,19 +50,37 @@ my $log = Slim::Utils::Log->addLogCategory({
 
 my $prefs = preferences('plugin.yandexconnect');
 
-# ---- state ---------------------------------------------------------------
+# ---- playback lifecycle state (P0-C event machine) ---------------------------
 
 my $state       = 'OFF';
 my $cloudActive = 0;
-my $ownsLms     = 0;
 my $epoch       = 0;
 my $generation  = 0;
 my $initDone    = 0;
 
+# ---- ownership state machine (0.0.25) ----------------------------------------
+
+my $ownState  = 'UNBOUND';   # UNBOUND|IDLE|CLAIM_PENDING|OWNED|FOREIGN_SOURCE|RELEASING|FAILED
+my $readyState = 'NOT_READY';
+my $ynisonConnected = 0;
+my $ownDispatchUntil = 0;    # suppression window: our own execute() broadcasts
+                             # arrive asynchronously and must not be mistaken
+                             # for user actions
+my $corr = 'g0';             # correlation id of the current chain
+
+# ---- playable tracking (latest-wins) -----------------------------------------
+
+my $lastReceivedPlayable = ''; my $lastReceivedQueueIdx = -1;
+my $desiredKey   = '';        # "<playable_id>:<queue_index>" we last decided to play
+my $appliedKey   = '';        # key actually passed to _launch_prepared
+my %pendingFrame = ();        # latched frame while no player bound
+my $pendingAt    = 0;
+
 # opaque_id -> prepared stream (resolved by the ProtocolHandler)
 my %opaque;
 
-# playback confirmation watch
+# ---- playback confirmation watch ---------------------------------------------
+
 my $watchCurrent  = '';   # URL we expect to see playing
 my $watchItem     = '';   # handle of the prepared stream
 my $watchClientId = '';
@@ -60,8 +90,10 @@ my $watchProgress = 0;    # consecutive ticks with advancing position
 my $watchWasLive  = 0;    # reached PLAYING at least once (for ENDED)
 my $watchArmed    = 0;    # playback watch timer scheduled
 my $watchTicks    = 0;    # diag counter
+my $durLogged     = 0;    # DURATION_RESOLVED logged once per watch session
 
-# Ynison mirror state (P0-B1): last known server state + our last reply
+# ---- Ynison mirror state (P0-B1) ---------------------------------------------
+
 my $ynisonActive   = 0;   # server says our device is the active player
 my $ynisonPlayable = '';  # playable_id the server wants us to play
 my $ynisonPaused   = 0;   # server-side pause flag
@@ -73,13 +105,40 @@ my $ynisonStateSeen = 0;  # diag counter for throttled logging
 
 sub state        { return $state }
 sub cloud_active { return $cloudActive }
-sub owns_lms     { return $ownsLms }
+sub own_state    { return $ownState }
+sub readiness    { return $readyState }
+
+# owns_lms kept for compatibility: 1 iff ownership is claimed or confirmed.
+sub owns_lms { return ($ownState eq 'CLAIM_PENDING' || $ownState eq 'OWNED') ? 1 : 0 }
+
+sub diag_state {
+	my $pendingAge = $pendingAt ? int(time() - $pendingAt) : -1;
+	return {
+		state        => $state,
+		own          => $ownState,
+		ready        => $readyState,
+		generation   => $generation,
+		epoch        => $epoch,
+		corr         => $corr,
+		watch_item   => $watchItem || '',
+		watch_client => $watchClientId || '',
+		ynison_active   => $ynisonActive,
+		ynison_paused   => $ynisonPaused,
+		ynison_connected=> $ynisonConnected,
+		last_received   => $lastReceivedPlayable . ':' . $lastReceivedQueueIdx,
+		desired_key     => $desiredKey,
+		applied_key     => $appliedKey,
+		dispatch_window => $ownDispatchUntil,
+		pending_age     => $pendingAge,
+		opaque_count    => scalar(keys %opaque),
+	};
+}
 
 sub set_state {
 	my ($new) = @_;
 	if ($new ne $state) {
-		$log->info(sprintf("[event] %s -> %s item=%s epoch=%d generation=%d",
-			$state, $new, $watchItem || '-', $epoch, $generation));
+		$log->info(sprintf("[event] %s -> %s item=%s epoch=%d generation=%d corr=%s",
+			$state, $new, $watchItem || '-', $epoch, $generation, $corr));
 		$state = $new;
 	}
 	# (Re)arm the playback confirmation watch whenever playback-related
@@ -89,55 +148,254 @@ sub set_state {
 		 $state eq 'STREAM_OPENED' || $state eq 'STREAMING' ||
 		 $state eq 'PLAYING' || $state eq 'PAUSED')) {
 		$watchArmed = 1;
-		Slim::Utils::Timers::setTimer(undef, Time::HiRes::time() + 0.4, \&_playbackWatch);
+		Slim::Utils::Timers::setTimer(undef, time() + 0.4, \&_playbackWatch);
 	}
 }
+
+# ---- ownership helpers --------------------------------------------------------
+
+sub _set_own {
+	my ($new, $why) = @_;
+	return if $new eq $ownState;
+	$log->info("[own] $ownState -> $new ($why) corr=$corr");
+	$ownState = $new;
+	_readiness();
+}
+
+sub _current_url {
+	my ($client) = @_;
+	return '' unless $client;
+	my $u = eval { Slim::Player::Playlist::url($client) };
+	return defined $u ? $u : '';
+}
+
+# Issue a player command as OURS. LMS broadcasts playlist requests
+# asynchronously (after execute() returns), so a synchronous flag cannot
+# distinguish our commands from user actions — a short time window does.
+sub _exec {
+	my ($client, @cmd) = @_;
+	$ownDispatchUntil = time() + 2;
+	return $client->execute(\@cmd);
+}
+
+sub _is_ours {
+	my ($client) = @_;
+	return 0 unless $client && $watchCurrent;
+	my $cur = _current_url($client);
+	return 0 if $cur eq '';
+	return $cur eq $watchCurrent;
+}
+
+# readiness = helper running AND ynison connected AND config valid AND player bound
+sub _readiness {
+	my $helperOk = (Plugins::YandexConnect::Supervisor::status_text() || '') eq 'running';
+	my $cfgOk    = (($prefs->get('player_id') || '') ne '');
+	my $playerOk = defined _bound_client() ? 1 : 0;
+	my $new = ($helperOk && $ynisonConnected && $cfgOk && $playerOk) ? 'READY' : 'NOT_READY';
+	if ($new ne $readyState) {
+		$log->info("readiness: $readyState -> $new (helper=$helperOk ynison=$ynisonConnected cfg=$cfgOk player=$playerOk)");
+		$readyState = $new;
+	}
+	return $readyState;
+}
+
+sub _release_session {
+	my ($client, $why) = @_;
+
+	# Cancel outstanding prepares and drop opaque refs.
+	$epoch++;
+	$generation++;    # invalidate any in-flight callback
+	_set_own('RELEASING', $why || 'release');
+	for my $op (keys %opaque) {
+		Plugins::YandexConnect::Supervisor::rpc('cancel', { handle => $opaque{$op}->{handle} }, sub {});
+		delete $opaque{$op};
+	}
+	$ynisonItem = '';   # the handle is gone; allow a fresh fire later
+	$watchItem  = '';
+	$watchCurrent = '';
+	$watchClientId = '';
+	$appliedKey = '';
+	$durLogged  = 0;
+
+	if ($client) {
+		# Restore the original queue when allowed (QueueGuard enforces the
+		# policy: no autostart, never over a newer local user choice).
+		Plugins::YandexConnect::QueueGuard::restore($client);
+	}
+	set_state('IDLE');
+	_set_own('IDLE', 'released');
+	$log->info("controller released playback ($why) corr=g$generation");
+	return { ok => 1 };
+}
+
+sub release {
+	my ($client) = @_;
+	return _release_session($client, 'release()');
+}
+
+# Test hook (fixture stand only): return the machinery to a clean idle.
+sub test_reset {
+	my $client = _bound_client();
+	_watch_disarm('test reset');
+	%pendingFrame = (); $pendingAt = 0;
+	$desiredKey = ''; $appliedKey = '';
+	$lastReceivedPlayable = ''; $lastReceivedQueueIdx = -1;
+	$ynisonActive = 0; $ynisonPaused = 0; $ynisonItem = '';
+	$ynisonReportedPaused = -1;
+	$ownDispatchUntil = 0;
+	if ($client) { Plugins::YandexConnect::QueueGuard::clear($client); }
+	for my $op (keys %opaque) { delete $opaque{$op}; }
+	set_state('IDLE');
+	_set_own('IDLE', 'test reset');
+	$log->info("TEST_RESET done corr=g$generation");
+	return { ok => 1 };
+}
+
+# ---- subscription init --------------------------------------------------------
 
 sub init {
 	return if $initDone;
 	$initDone = 1;
 
 	# newsong: the playlist actually moved to our track -> ENQUEUED.
+	# A foreign newsong while we are claiming cancels the claim.
 	Slim::Control::Request::subscribe(sub {
 		my ($request) = @_;
-		return unless $state eq 'DISPATCHED' || $state eq 'PREPARED';
-		return unless $request->client() && $request->client()->id eq $watchClientId;
+		return unless $request->client() && $watchClientId
+			&& $request->client()->id eq $watchClientId;
 		my $url = $request->getParam('_newSongUrl') || '';
-		return unless $url eq $watchCurrent;
-		set_state('ENQUEUED');
+		return if $url eq '';
+		if ($url eq $watchCurrent) {
+			set_state('ENQUEUED') if $state eq 'DISPATCHED' || $state eq 'PREPARED';
+		} elsif ($ownState eq 'CLAIM_PENDING') {
+			# A different item started on our target player while we were
+			# claiming: the user acted locally. Cancel the claim, do NOT
+			# touch their source.
+			$generation++;
+			$log->info("PENDING_CANCELLED newsong foreign url corr=g$generation");
+			_watch_disarm('foreign newsong');
+			_set_own('FOREIGN_SOURCE', 'foreign newsong during claim');
+			Plugins::YandexConnect::QueueGuard::discard($request->client());
+		}
 	}, [['playlist'], ['newsong']]);
 
-	# pause / stop detection moved to _playbackWatch (player status is the
-	# only reliable source; request-string sniffing produced false PAUSED).
+	# Local user actions (pause/stop/play from the UI) cancel a pending
+	# claim and move ownership to FOREIGN_SOURCE when they change the item.
 	Slim::Control::Request::subscribe(sub {
 		my ($request) = @_;
-		return unless $request->client() && $request->client()->id eq $watchClientId;
+		return if time() < $ownDispatchUntil;   # our own broadcasts
+		return unless $request->client() && $watchClientId
+			&& $request->client()->id eq $watchClientId;
 		my $cmd = $request->getRequestString() || '';
-		$log->info("[diag] playlist req: $cmd") if $cmd =~ /\b(pause|stop)\b/;
-	}, [['playlist'], ['pause', 'stop']]);
+		$log->info("[diag] playlist req: $cmd") if $cmd =~ /\b(pause|stop|play)\b/;
+		if ($cmd =~ /\b(pause|stop)\b/ && $ownState eq 'CLAIM_PENDING') {
+			$generation++;
+			$log->info("PENDING_CANCELLED local $cmd corr=g$generation");
+			_watch_disarm("local $cmd during claim");
+			_set_own('IDLE', "local $cmd during claim");
+		}
+	}, [['playlist'], ['pause', 'stop', 'play']]);
+
+	# Player appearance/disappearance: rebind pending state, recompute
+	# readiness. Never apply a stale pending frame blindly.
+	Slim::Control::Request::subscribe(sub {
+		_on_client_change('new');
+	}, [['client'], ['new']]);
+	Slim::Control::Request::subscribe(sub {
+		_on_client_change('delete');
+	}, [['client'], ['delete']]);
+
+	_readiness();
 
 	# Confirm actual playback: poll player state briefly.
-	Slim::Utils::Timers::setTimer(undef, Time::HiRes::time() + 0.5, \&_playbackWatch);
+	Slim::Utils::Timers::setTimer(undef, time() + 0.5, \&_playbackWatch);
 }
+
+sub _on_client_change {
+	my ($what) = @_;
+	my $client = _bound_client();
+	_readiness();
+	$log->info("client $what: " . ($client ? 'configured player present' : 'configured player absent') . " own=$ownState");
+
+	# A rebind opportunity appeared: re-validate the latched frame instead
+	# of applying it blindly (freshness, still active, generation intact).
+	if ($client && %pendingFrame && $pendingAt) {
+		my $age = time() - $pendingAt;
+		if ($age > 60) {
+			$log->info("PENDING_STALE_DROPPED age=${age}s corr=g$generation");
+			%pendingFrame = (); $pendingAt = 0;
+			# Ask the helper for the fresh state (live mode re-emits the
+			# last ynison_state on resync); fixture mode has none.
+			Plugins::YandexConnect::Supervisor::rpc('resync', {}, sub {});
+		} else {
+			my $d = {%pendingFrame};
+			%pendingFrame = (); $pendingAt = 0;
+			$log->info("PENDING_REBIND age=${age}s -> re-validate corr=g$generation");
+			_apply_ynison_state($d);
+		}
+	} elsif (!$client) {
+		# Player went away while we owned it: disarm, keep the queue intact.
+		if ($ownState ne 'UNBOUND' && $ownState ne 'IDLE') {
+			$generation++;
+			_watch_disarm('player disappeared');
+			_set_own('UNBOUND', 'player disappeared');
+		}
+	}
+}
+
+sub _watch_disarm {
+	my ($why) = @_;
+	$watchArmed     = 0;
+	$watchClientId  = '';
+	$watchCurrent   = '';
+	$watchItem      = '';
+	$watchLastPos   = -1;
+	$watchProgress  = 0;
+	$watchWasLive   = 0;
+	$durLogged      = 0;
+	$log->info("watch disarmed ($why) corr=g$generation") if $why;
+}
+
+# ---- playback confirmation watch ---------------------------------------------
 
 sub _playbackWatch {
 	my ($obj) = @_;
 	$watchArmed = 0;
 	my $active = $state eq 'ENQUEUED' || $state eq 'STREAM_OPENED'
-		|| $state eq 'STREAMING' || $state eq 'PLAYING' || $state eq 'PAUSED';
+		|| $state eq 'STREAMING' || $state eq 'PLAYING' || $state eq 'PAUSED'
+		|| $state eq 'DISPATCHED';
 	return unless $active && $watchClientId;
 
 	my $client = Slim::Player::Client::getClient($watchClientId);
 	if (!$client) {
 		set_state('FAILED');
-		$watchClientId = '';
+		_watch_disarm('client gone');
+		_set_own('FAILED', 'watch: client gone');
+		return;
+	}
+
+	# OWNERSHIP CHECK FIRST (F3): the actual current item must be ours.
+	my $curUrl = _current_url($client);
+	if ($curUrl ne '' && $curUrl ne $watchCurrent) {
+		if ($ownState eq 'CLAIM_PENDING' && $state eq 'DISPATCHED') {
+			# Async queue switch in progress — keep waiting for newsong
+			# (a foreign newsong cancels the claim in the subscription).
+			Slim::Utils::Timers::setTimer(undef, time() + 0.5, \&_playbackWatch);
+			return;
+		}
+		$log->info("FOREIGN_SOURCE current=" . ($curUrl || '-') . " expected=$watchCurrent corr=g$generation");
+		_set_own('FOREIGN_SOURCE', 'current item is not ours');
+		_watch_disarm('foreign source');
+		set_state('IDLE');
+		Plugins::YandexConnect::QueueGuard::discard($client);
 		return;
 	}
 
 	my $player = eval { $client->master() };
 	if (!$player) {
 		set_state('FAILED');
-		$watchClientId = '';
+		_watch_disarm('no master');
+		_set_own('FAILED', 'watch: no master');
 		return;
 	}
 	my $elapsed = eval { Slim::Player::Source::songTime($client) };
@@ -150,23 +408,31 @@ sub _playbackWatch {
 			last;
 		}
 	}
+	if ($durationSec > 0 && !$durLogged) {
+		$durLogged = 1;
+		$log->info("DURATION_RESOLVED handle=$watchItem duration_ms=" . int($durationSec * 1000) . " corr=g$generation");
+	}
 
 	my $playing = $client->isPlaying() ? 1 : 0;
 	my $paused  = $client->isPaused()  ? 1 : 0;
-	$log->info(sprintf("[diag] watch state=%s playing=%s paused=%s elapsed=%s last=%s",
-		$state, $playing, $paused, $elapsed, $watchLastPos)) if $watchTicks++ % 6 == 0;
+	$log->info(sprintf("[diag] watch state=%s playing=%s paused=%s elapsed=%s own=%s",
+		$state, $playing, $paused, $elapsed, $ownState)) if $watchTicks++ % 6 == 0;
 
 	if ($paused) {
 		my $wasPaused = $state eq 'PAUSED';
 		set_state('PAUSED') if !$wasPaused;
 		# report only on the transition, not on every watch tick
-		_report_to_ynison(1, int(($elapsed > 0 ? $elapsed : 0) * 1000), int($durationSec * 1000))
+		_report_to_ynison(1, int(($elapsed > 0 ? $elapsed : 0) * 1000), int($durationSec * 1000), 'paused transition')
 			if $ynisonActive && $ynisonItem && !$wasPaused;
-		Slim::Utils::Timers::setTimer(undef, Time::HiRes::time() + 0.5, \&_playbackWatch);
+		Slim::Utils::Timers::setTimer(undef, time() + 0.5, \&_playbackWatch);
 		return;
 	}
 
 	if ($playing) {
+		if ($ownState ne 'OWNED') {
+			_set_own('OWNED', 'current item verified as ours');
+			$log->info("OWNERSHIP_CONFIRMED url=$watchCurrent corr=g$generation");
+		}
 		if ($elapsed >= 0 && $elapsed > $watchLastPos) {
 			if (++$watchProgress >= 2) {
 				if ($state ne 'PLAYING') {
@@ -174,8 +440,8 @@ sub _playbackWatch {
 					$watchWasLive = 1;
 					# "started" only here: LMS plays our item and moves.
 					$log->info("started item=$watchItem url=$watchCurrent " .
-						"client=" . $watchClientId . " epoch=$epoch generation=$generation");
-					_report_to_ynison(0, int($elapsed * 1000), int($durationSec * 1000))
+						"client=" . $watchClientId . " epoch=$epoch generation=$generation corr=g$generation");
+					_report_to_ynison(0, int($elapsed * 1000), int($durationSec * 1000), 'playback confirmed')
 						if $ynisonActive && $ynisonItem;
 				}
 			}
@@ -188,38 +454,45 @@ sub _playbackWatch {
 		if ($watchWasLive && $durationSec > 0 && $watchLastPos >= 0
 			&& $watchLastPos >= $durationSec - 1.5) {
 			set_state('ENDED');
-			_report_to_ynison(0, int($durationSec * 1000), int($durationSec * 1000))
+			_report_to_ynison(0, int($durationSec * 1000), int($durationSec * 1000), 'natural EOF')
 				if $ynisonActive && $ynisonItem;
-			$watchClientId = '';
+			_watch_disarm('natural EOF');
+			_set_own('IDLE', 'natural EOF');
 			return;
 		} elsif ($watchWasLive) {
 			# Manual stop mid-track: legitimate user action, not a failure.
-			$log->info("playback stopped by user at " . ($watchLastPos || 0) . "s of $watchCurrent");
-			$watchClientId = '';
+			$log->info("playback stopped by user at " . ($watchLastPos || 0) . "s of $watchCurrent corr=g$generation");
+			_watch_disarm('manual stop');
+			_set_own('IDLE', 'manual stop');
 			set_state('IDLE');
 			return;
 		} elsif (++$watchTries > 40) {
 			set_state('FAILED');
-			$log->error("playback never started for $watchCurrent");
-			$watchClientId = '';
+			$log->error("playback never started for $watchCurrent corr=g$generation");
+			_watch_disarm('never started');
+			_set_own('FAILED', 'watch: never started');
 			return;
 		}
 	}
 
-	Slim::Utils::Timers::setTimer(undef, Time::HiRes::time() + 0.5, \&_playbackWatch);
+	Slim::Utils::Timers::setTimer(undef, time() + 0.5, \&_playbackWatch);
 }
 
-# ---- P0-C: play a fixture item ---------------------------------------------------
+# ---- P0-C: play a fixture item (legacy path, Settings button) ----------------
 
 sub play_item {
 	my ($client, $item, $quality) = @_;
 	return unless $client;
 	$quality ||= $prefs->get('quality') || 'prefer_lossless';
 
-	# Only an explicitly configured player (SPEC: never auto-pick).
+	# Only the explicitly configured player (SPEC: never auto-pick).
 	my $wanted = $prefs->get('player_id') || '';
 	return { ok => 0, code => 'DEVICE_OFFLINE', detail => 'no player configured' }
 		if $wanted eq '';
+	# F1: never dispatch to a client other than the configured one.
+	return { ok => 0, code => 'DEVICE_MISMATCH',
+		detail => "client " . $client->id . " != configured $wanted" }
+		if $client->id ne $wanted;
 
 	# Guard against re-entrancy while preparing.
 	return { ok => 0, code => 'BUSY' } if $state eq 'PREPARING';
@@ -229,6 +502,7 @@ sub play_item {
 	$generation++;
 	my $myEpoch = $epoch;
 	my $myGen   = $generation;
+	my $myKey   = 'item:' . ($item || '');
 
 	Plugins::YandexConnect::Supervisor::rpc('prepare',
 		{ item => $item, quality => $quality, position_ms => 0 },
@@ -236,65 +510,22 @@ sub play_item {
 			my ($res, $err) = @_;
 
 			# Late answers from an old epoch must not change anything.
-			return if $myEpoch != $epoch || $myGen != $generation;
+			if ($myEpoch != $epoch || $myGen != $generation) {
+				$log->info("STALE_CALLBACK_DROPPED corr=g$myGen (now g$generation)");
+				return;
+			}
 
 			if ($err) {
 				set_state('FAILED');
+				_set_own('FAILED', 'prepare failed');
 				$log->error("prepare failed: " . ($err->{code} || '?') .
 					" item=$item epoch=$myEpoch generation=$myGen");
-				Plugins::YandexConnect::QueueGuard::restore($client);
+				Plugins::YandexConnect::QueueGuard::discard($client);
 				return;
 			}
 
 			my $opaque = _new_opaque($res);
-			$ownsLms = 1;
-			$watchItem = $res->{handle} || '';
-
-			my $transport = $prefs->get('transport_mode') || 'custom_protocol';
-			my $playUrl = $transport eq 'direct_http'
-				? $opaque{$opaque}->{stream_url}
-				: "yc://play/$opaque";
-
-			set_state('PREPARED');
-			$log->info("prepared handle=" . $res->{handle} .
-				" codec=" . ($res->{codec} || '?') .
-				" rate=" . ($res->{rate_hz} || '?') .
-				" bits=" . (defined $res->{bits} ? $res->{bits} : '?') .
-				" transport=$transport epoch=$myEpoch generation=$myGen");
-
-			# Dispatch playback via the local player. Nothing further is
-			# claimed here: ENQUEUED/PLAYING come from LMS events/status.
-			$watchCurrent  = $playUrl;
-			$watchClientId = $client->id;
-			$watchTries    = 0;
-			$watchLastPos  = -1;
-			$watchProgress = 0;
-			$watchWasLive  = 0;
-			my $ok = eval {
-				# Isolate the queue: the old playlist must not survive our
-				# item, otherwise LMS auto-advances into foreign tracks
-				# (e.g. leftover Qobuz entries) when our track ends.
-				$client->execute(['playlist', 'clear']);
-				$client->execute(['playlist', 'play', $playUrl]);
-				1
-			};
-			if (!$ok || $@) {
-				set_state('FAILED');
-				$log->error("dispatch failed: $@");
-				return;
-			}
-			# Paused handoff: hold the player at the app's position and
-			# confirm the paused state to the server right away — silence
-			# here makes the app abandon the device within ~1s.
-			if ($ynisonPaused) {
-				$client->execute(['pause', '1']);
-				if ($ynisonProgressMs > 0) {
-					$client->execute(['time', int($ynisonProgressMs / 1000)]);
-				}
-				_report_to_ynison(1, $ynisonProgressMs, $ynisonDurMs)
-					if $ynisonActive && $ynisonItem;
-			}
-			set_state('DISPATCHED');
+			_launch_prepared($client, $opaque, $myKey);
 		});
 
 	return { ok => 1, state => 'PREPARING' };
@@ -305,7 +536,7 @@ sub play_item {
 sub on_resolved {
 	my ($url, $streamUrl) = @_;
 	if ($watchCurrent && $url eq $watchCurrent) {
-		$log->info("[event] RESOLVED item=$watchItem uri=$url -> $streamUrl epoch=$epoch generation=$generation");
+		$log->info("[event] RESOLVED item=$watchItem uri=$url -> $streamUrl epoch=$epoch generation=$generation corr=g$generation");
 	}
 }
 
@@ -316,7 +547,7 @@ sub on_resolved {
 sub on_stream_requested {
 	my ($url) = @_;
 	if (($state eq 'DISPATCHED' || $state eq 'ENQUEUED') && $watchCurrent && $url eq $watchCurrent) {
-		$log->info("[event] STREAM_REQUESTED item=$watchItem uri=$url epoch=$epoch generation=$generation");
+		$log->info("[event] STREAM_REQUESTED item=$watchItem uri=$url epoch=$epoch generation=$generation corr=g$generation");
 	}
 }
 
@@ -340,16 +571,16 @@ sub on_stream_event {
 		set_state('STREAM_OPENED');
 		$log->info("[event] STREAM_OPENED item=$watchItem handle=$handle " .
 			"bytes=" . ($d->{size} // '?') . " range=" . ($d->{range_start} // 0) .
-			"-" . ($d->{range_end} // '?') . " epoch=$epoch generation=$generation");
+			"-" . ($d->{range_end} // '?') . " epoch=$epoch generation=$generation corr=g$generation");
 	} elsif ($op eq 'stream_progress') {
 		if ($state ne 'PLAYING' && $state ne 'PAUSED') {
 			set_state('STREAMING');
 		}
 		$log->info("[event] STREAMING item=$watchItem handle=$handle bytes=" .
-			($d->{bytes} // '?') . " epoch=$epoch generation=$generation");
+			($d->{bytes} // '?') . " epoch=$epoch generation=$generation corr=g$generation");
 	} elsif ($op eq 'stream_done') {
 		$log->info("[event] STREAM_DONE item=$watchItem handle=$handle bytes=" .
-			($d->{bytes} // '?') . " epoch=$epoch generation=$generation");
+			($d->{bytes} // '?') . " epoch=$epoch generation=$generation corr=g$generation");
 	}
 }
 
@@ -400,30 +631,94 @@ sub resolve_opaque {
 	return $entry;
 }
 
-# ---- release / error paths ------------------------------------------------
+# ---- unified dispatch (0.0.25: both content paths land here) -----------------
 
-sub release {
-	my ($client) = @_;
+# _launch_prepared($client, $opaqueKey, $applyKey)
+#   $client   : the CONFIGURED player client (guarded again here — F1/T16)
+#   $opaqueKey: key in %opaque of the prepared stream
+#   $applyKey : "<playable_id>:<queue_index>" (live) or "item:<id>" (fixture)
+sub _launch_prepared {
+	my ($client, $opaqueKey, $applyKey) = @_;
 
-	# Cancel outstanding prepares and drop opaque refs.
-	$epoch++;
-	for my $op (keys %opaque) {
-		Plugins::YandexConnect::Supervisor::rpc('cancel', { handle => $opaque{$op}->{handle} }, sub {});
-		delete $opaque{$op};
+	my $configured = $prefs->get('player_id') || '';
+	if (!$client || $client->id ne $configured) {
+		$log->error("DEVICE_MISMATCH dispatch to " . ($client ? $client->id : '?') . " vs configured $configured corr=g$generation");
+		set_state('FAILED');
+		_set_own('FAILED', 'device mismatch');
+		return;
 	}
-	$ynisonItem = '';   # the handle is gone; allow a fresh fire later
 
-	if ($ownsLms && $client) {
-		Plugins::YandexConnect::QueueGuard::restore($client);
+	my $res = $opaque{$opaqueKey};
+	if (!$res) {
+		$log->error("launch: unknown opaque key corr=g$generation");
+		set_state('FAILED');
+		_set_own('FAILED', 'unknown opaque');
+		return;
 	}
-	$ownsLms = 0;
-	$watchClientId = '';
-	set_state('IDLE');
-	$log->info("controller released playback");
-	return { ok => 1 };
+
+	my $transport = $prefs->get('transport_mode') || 'custom_protocol';
+	my $playUrl = $transport eq 'direct_http'
+		? $res->{stream_url}
+		: "yc://play/$opaqueKey";
+
+	# F3 fix: watchItem is assigned on the live path too — duration lookup,
+	# progress reporting and natural-EOF detection all depend on it.
+	$watchItem = $res->{handle} || '';
+	$log->info("WATCH_ITEM_ASSIGNED handle=$watchItem corr=g$generation");
+	$durLogged = 0;
+
+	$watchCurrent  = $playUrl;
+	$watchClientId = $client->id;
+	$watchTries    = 0;
+	$watchLastPos  = -1;
+	$watchProgress = 0;
+	$watchWasLive  = 0;
+	$ynisonItem    = $watchItem;
+	$appliedKey    = $applyKey || '';
+
+	_set_own('CLAIM_PENDING', 'dispatch starting');
+	set_state('PREPARED');
+	$log->info("prepared handle=" . $res->{handle} .
+		" codec=" . ($res->{codec} || '?') .
+		" rate=" . ($res->{rate_hz} || '?') .
+		" bits=" . (defined $res->{bits} ? $res->{bits} : '?') .
+		" transport=$transport epoch=$epoch generation=$generation corr=g$generation");
+
+	# F7: snapshot the ORIGINAL queue ONCE per ownership session.
+	if (!Plugins::YandexConnect::QueueGuard::has($client)) {
+		my $snap = Plugins::YandexConnect::QueueGuard::capture($client);
+		$log->info($snap ? "SNAPSHOT_CAPTURED corr=g$generation" : "SNAPSHOT_SKIPPED (empty queue) corr=g$generation");
+	}
+
+	my $ok = eval {
+		# Isolate the queue: the old playlist must not survive our item,
+		# otherwise LMS auto-advances into foreign tracks when it ends.
+		_exec($client, 'playlist', 'clear');
+		_exec($client, 'playlist', 'play', $playUrl);
+		1
+	};
+	if (!$ok || $@) {
+		set_state('FAILED');
+		_set_own('FAILED', 'dispatch failed');
+		$log->error("dispatch failed: $@ corr=g$generation");
+		_watch_disarm('dispatch failed');
+		return;
+	}
+
+	# Paused handoff: hold the player at the app's position and confirm
+	# the paused state to the server right away — silence here makes the
+	# app abandon the device within ~1s.
+	if ($ynisonPaused) {
+		_exec($client, 'pause', '1');
+		_exec($client, 'time', int($ynisonProgressMs / 1000)) if $ynisonProgressMs > 0;
+		_report_to_ynison(1, $ynisonProgressMs, $ynisonDurMs, 'paused handoff ACK')
+			if $ynisonActive && $ynisonItem;
+	}
+
+	set_state('DISPATCHED');
 }
 
-# ---- helper events (Ynison path, P1) --------------------------------------
+# ---- helper events (Ynison path, P1) ------------------------------------------
 
 sub on_helper_event {
 	my ($msg) = @_;
@@ -439,6 +734,7 @@ sub on_helper_event {
 		# Helper restarted: re-check auth state. A token may have been
 		# obtained earlier (or on another machine of the same install):
 		# authorized -> reconnect the Ynison channel.
+		_readiness();
 		Plugins::YandexConnect::Supervisor::rpc('auth.status', {}, sub {
 			my ($res, $err) = @_;
 			if (!$err && $res->{state} && $res->{state} eq 'authorized') {
@@ -449,7 +745,9 @@ sub on_helper_event {
 		});
 	} elsif ($op eq 'connection') {
 		$cloudActive = $msg->{data}->{connected} ? 1 : 0;
+		$ynisonConnected = $cloudActive;
 		set_state($cloudActive ? 'CONNECTING' : 'IDLE');
+		_readiness();
 	} elsif ($op eq 'account_info') {
 		# Which Yandex account the token belongs to (login only, no
 		# tokens). Priceless when "the app plays a different account".
@@ -470,7 +768,9 @@ sub on_helper_event {
 	} elsif ($op eq 'ynison_state') {
 		_apply_ynison_state($msg->{data});
 	} elsif ($op eq 'ynison_connection_lost') {
+		$ynisonConnected = 0;
 		$log->warn("ynison connection lost: " . ($msg->{data}->{detail} || '?'));
+		_readiness();
 	} elsif ($op eq 'ynison_reconnecting') {
 		$log->info("ynison reconnecting in " . ($msg->{data}->{backoff_s} || '?') . "s");
 	} elsif ($op eq 'ynison_error') {
@@ -479,10 +779,13 @@ sub on_helper_event {
 }
 
 # _apply_ynison_state mirrors the server state onto the local player.
-# Rules (P0-B1):
+# Rules (P0-B1 + 0.0.25):
 #  - act only when the server made OUR device the active one;
-#  - a new playable -> prepare + play (lossless, yc:// opaque);
-#  - pause flag change -> local pause/resume;
+#  - latest-wins: a new (playable_id, queue_index) supersedes any
+#    in-flight prepare (generation bump); late callbacks are dropped;
+#  - same desired key re-fires only when we are NOT confirmed to play it;
+#  - pause flag changes mirror locally only when we OWN the current item;
+#  - no bound client -> latch the frame (pending), never apply blindly;
 #  - local confirmations (PLAYING/PAUSED/ENDED) are reported back, but
 #    never as a reaction to a server frame (no ping-pong loops).
 sub _apply_ynison_state {
@@ -494,10 +797,11 @@ sub _apply_ynison_state {
 	if ($ynisonStateSeen % 10 == 1 || $activeNow != $ynisonActive) {
 		my $pl = $d->{playable} || {};
 		my $adid = $d->{active_device_id} || '';
-		$log->info(sprintf("ynison state #%d active=%d paused=%d playable=%s title=%s dur_ms=%s progress_ms=%s adev=%s",
+		$log->info(sprintf("ynison state #%d active=%d paused=%d playable=%s title=%s dur_ms=%s progress_ms=%s adev=%s own=%s",
 			$ynisonStateSeen, $activeNow, ($d->{paused} ? 1 : 0),
-			($pl->{playable_id} || ''), ($pl->{title} || ''), ($d->{duration_ms} || 0),
-			($d->{progress_ms} || 0), substr($adid, 0, 8)));
+			(defined $pl->{playable_id} ? $pl->{playable_id} : ''),
+			($pl->{title} || ''), ($d->{duration_ms} || 0),
+			($d->{progress_ms} || 0), substr($adid, 0, 8), $ownState));
 	}
 
 	$ynisonActive   = $activeNow;
@@ -505,123 +809,150 @@ sub _apply_ynison_state {
 	$ynisonDurMs    = $d->{duration_ms} || 0;
 	$ynisonProgressMs = $d->{progress_ms} || 0;
 	my $pl = $d->{playable} || {};
-	my $playableId = $pl->{playable_id} || '';
+	# NOTE: perl falsy trap — "0" || '' yields ''. playable_id must be
+	# taken by definedness, a numeric "0" is a legal sentinel (tests).
+	my $playableId = defined $pl->{playable_id} ? $pl->{playable_id} : '';
+	my $qIdx = defined $d->{queue_index} ? int($d->{queue_index}) : -1;
 
-	my $client = $watchClientId
-		? Slim::Player::Client::getClient($watchClientId)
-		: _bound_client();
+	$lastReceivedPlayable = $playableId;
+	$lastReceivedQueueIdx = $qIdx;
+	$corr = 'g' . $generation;
 
+	# F1: the CONFIGURED player only — watchClientId must never override it.
+	my $client = _bound_client();
 	if (!$client) {
-		$log->warn("ynison: no bound client (player_id='" . ($prefs->get('player_id') || '') . "')");
+		# F2: latch the frame; never apply it without a player.
+		if ($activeNow && $playableId ne '') {
+			%pendingFrame = %$d;
+			$pendingAt = time();
+			$log->info("ynison: no bound client — pending latched (rebind will re-validate) corr=$corr");
+		} else {
+			%pendingFrame = ();
+			$pendingAt = 0;
+		}
+		_set_own('UNBOUND', 'configured player not in LMS');
+		_readiness();
 		return;
 	}
+	%pendingFrame = ();
+	$pendingAt = 0;
+	_readiness();
 
-	# The session moved away from our device. If we are still driving the
-	# player, stop our item — stale playback must not outlive the handoff
-	# (the owner sees "the Daphile plays something else" otherwise).
+	# The session moved away from our device. Only stop OUR item, and
+	# only when the current item is really ours (F4: never stop foreign).
 	if (!$ynisonActive) {
-		if ($ownsLms && $client && $state ne 'IDLE') {
-			$log->info("ynison: device no longer active -> local stop");
-			$client->execute(['stop']);
-			release($client);
+		if ($ownState eq 'OWNED' || $ownState eq 'CLAIM_PENDING') {
+			if ($ownState eq 'OWNED' && _is_ours($client)) {
+				$log->info("ynison: device no longer active -> local stop (ours) corr=$corr");
+				_exec($client, 'stop');
+				_release_session($client, 'handoff away');
+			} elsif ($ownState eq 'CLAIM_PENDING') {
+				$generation++;   # cancel the in-flight prepare/claim
+				$log->info("ynison: device inactive during claim -> claim cancelled corr=g$generation");
+				_watch_disarm('inactive during claim');
+				_set_own('IDLE', 'claim cancelled by deactivation');
+			} else {
+				_watch_disarm('inactive while claiming, not ours');
+				_set_own('IDLE', 'deactivated before ownership');
+			}
+		} elsif ($ownState eq 'FOREIGN_SOURCE') {
+			_set_own('IDLE', 'session left while foreign source plays');
 		}
 		return;
 	}
 
-	# Fire on a new playable, or on any frame when the last one never
-	# actually started (e.g. the frame arrived while no player was bound).
-	# A paused handoff fires too: we load the item but keep it paused and
-	# confirm the state to the server, otherwise the app abandons the
-	# device within ~1s and moves playback back to the phone.
-	if ($playableId && ($playableId ne $ynisonPlayable || ($ynisonItem eq '' && $state ne 'PLAYING' && $state ne 'STREAMING'))) {
-		# The server points at a different track (or a first one).
-		$ynisonPlayable = $playableId;
-		return if $state eq 'PREPARING' || $state eq 'DISPATCHED';
-		_play_ynison_track($client, $pl, $ynisonDurMs);
+	# Active now. Decide what the server wants us to play.
+	# NOTE: perl falsy trap — "0" is a legal numeric playable_id; empty
+	# STRING is the only "no playable" signal.
+	if ($playableId ne '') {
+		my $key = $playableId . ':' . $qIdx;
+		my $cur = _current_url($client);
+
+		if ($key ne $desiredKey) {
+			# NEW desired track: bump the generation so any in-flight
+			# prepare for an older track dies (latest-wins, T04/T05).
+			$desiredKey = $key;
+			$generation++;
+			$corr = 'g' . $generation;
+		}
+
+		# Fire when: different from what we applied, OR we never launched
+		# it, OR we are no longer confirmed to play it (e.g. a foreign
+		# source took over — an explicit re-selection must win it back).
+		my $needFire =
+			   $key ne $appliedKey
+			|| $watchCurrent eq ''
+			|| ($watchCurrent && $cur ne '' && $cur ne $watchCurrent)
+			|| ($ownState ne 'OWNED' && $ownState ne 'CLAIM_PENDING' && $state ne 'PREPARING');
+
+		if ($needFire) {
+			$log->info("ynison: desired $key (own=$ownState cur=" . ($cur || '-') . ") -> dispatch corr=$corr");
+			_play_ynison_track($client, $pl, $ynisonDurMs, $qIdx);
+		} else {
+			$log->info("ynison: desired $key already applied, no re-fire (own=$ownState) corr=$corr");
+		}
 		return;
 	}
 
 	return unless $ynisonItem;     # nothing of ours is loaded yet
 
-	# Pause/resume mirror (only for the item we're driving).
+	# Pause/resume mirror — ONLY for an item we own (F4: never touch a
+	# foreign source with our pause/resume).
+	if (!_is_ours($client)) {
+		$log->info("ynison: pause mirror skipped (not our item) corr=$corr") if $ynisonPaused != $ynisonReportedPaused;
+		return;
+	}
 	if ($ynisonPaused && $state =~ /^(PLAYING|STREAMING|ENQUEUED|STREAM_OPENED)$/) {
-		$log->info("ynison: remote pause -> local pause");
-		$client->execute(['pause', '1']);
+		$log->info("ynison: remote pause -> local pause corr=$corr");
+		_exec($client, 'pause', '1');
 	} elsif (!$ynisonPaused && $state =~ /^(PAUSED|ENQUEUED|DISPATCHED|PREPARED|STREAM_OPENED)$/) {
-		$log->info("ynison: remote resume -> local resume");
-		$client->execute(['pause', '0']);
+		$log->info("ynison: remote resume -> local resume corr=$corr");
+		_exec($client, 'pause', '0');
 	}
 }
 
 # _play_ynison_track resolves a real track through the helper (file-info ->
-# CDN URL, lossless preferred) and dispatches it via yc://.
+# CDN URL, lossless preferred; fixture stand: deterministic fixture item)
+# and dispatches it via the unified _launch_prepared.
 sub _play_ynison_track {
-	my ($client, $pl, $durMs) = @_;
+	my ($client, $pl, $durMs, $qIdx) = @_;
 
-	my $trackId = $pl->{playable_id} || '';
+	my $trackId = defined $pl->{playable_id} ? $pl->{playable_id} : '';   # "0" is legal
 	my $title   = $pl->{title} || $trackId;
-	return unless $trackId =~ /^\d+$/;
+	unless ($trackId =~ /^\d+$/) {
+		$log->warn("ynison: skip non-numeric playable_id='$trackId' (skip_reason=invalid_track_id)");
+		return;
+	}
 
 	set_state('PREPARING');
 	$epoch++;
 	$generation++;
 	my $myEpoch = $epoch;
 	my $myGen   = $generation;
+	my $myKey   = $trackId . ':' . ($qIdx // -1);
+	$corr = 'g' . $myGen;
 
 	Plugins::YandexConnect::Supervisor::rpc('prepare',
 		{ track_id => $trackId, title => $title, duration_ms => int($durMs || 0) },
 		sub {
 			my ($res, $err) = @_;
-			return if $myEpoch != $epoch || $myGen != $generation;
+			if ($myEpoch != $epoch || $myGen != $generation) {
+				$log->info("STALE_CALLBACK_DROPPED corr=g$myGen (now g$generation) skip_reason=superseded");
+				return;
+			}
 			if ($err) {
 				set_state('FAILED');
-				$log->error("ynison prepare failed: " . ($err->{code} || '?') . " " . ($err->{detail} || ''));
+				_set_own('FAILED', 'prepare failed');
+				$log->error("ynison prepare failed: " . ($err->{code} || '?') . " " . ($err->{detail} || '') . " corr=g$myGen");
 				$ynisonReportedPaused = -1;
+				Plugins::YandexConnect::QueueGuard::discard($client);
 				return;
 			}
 			my $opaque = _new_opaque($res);
 			$opaque{$opaque}->{duration_ms} ||= $durMs if $durMs;
-			$ownsLms = 1;
-			$ynisonItem = $res->{handle};
-
-			my $transport = $prefs->get('transport_mode') || 'custom_protocol';
-			my $playUrl = $transport eq 'direct_http'
-				? $opaque{$opaque}->{stream_url}
-				: "yc://play/$opaque";
-
-			set_state('PREPARED');
 			$log->info("ynison: playing track=$trackId title=$title codec=" . ($res->{codec} || '?') .
-				" size=" . ($res->{size} || '?') . " transport=$transport");
-
-			$watchCurrent  = $playUrl;
-			$watchClientId = $client->id;
-			$watchTries    = 0;
-			$watchLastPos  = -1;
-			my $ok = eval {
-				# Isolate the queue: the old playlist must not survive our
-				# item, otherwise LMS auto-advances into foreign tracks
-				# (e.g. leftover Qobuz entries) when our track ends.
-				$client->execute(['playlist', 'clear']);
-				$client->execute(['playlist', 'play', $playUrl]);
-				1
-			};
-			if (!$ok || $@) {
-				set_state('FAILED');
-				$log->error("dispatch failed: $@");
-				return;
-			}
-			# Paused handoff: hold the player at the app's position and
-			# confirm the paused state to the server right away — silence
-			# here makes the app abandon the device within ~1s.
-			if ($ynisonPaused) {
-				$client->execute(['pause', '1']);
-				if ($ynisonProgressMs > 0) {
-					$client->execute(['time', int($ynisonProgressMs / 1000)]);
-				}
-				_report_to_ynison(1, $ynisonProgressMs, $ynisonDurMs)
-					if $ynisonActive && $ynisonItem;
-			}
-			set_state('DISPATCHED');
+				" size=" . ($res->{size} || '?') . " corr=g$myGen");
+			_launch_prepared($client, $opaque, $myKey);
 		});
 }
 
@@ -638,11 +969,16 @@ sub _bound_client {
 # produced when the item wasn't bound yet. Such a report kills the whole
 # session ("Playing progress = N can't be greater than duration = 0").
 sub _report_to_ynison {
-	my ($paused, $progressMs, $durationMs) = @_;
+	my ($paused, $progressMs, $durationMs, $why) = @_;
 	my $dur = int($durationMs || 0);
 	my $prog = int($progressMs || 0);
-	return if $dur <= 0;                    # no duration -> cannot report safely
-	$prog = $dur if $prog > $dur;           # clamp: never exceed the duration
+	if ($dur <= 0) {                    # no duration -> cannot report safely
+		$log->info("PROGRESS_REPORT_SKIPPED reason=duration<=0 " . ($why || '') . " corr=g$generation");
+		return;
+	}
+	$prog = $dur if $prog > $dur;       # clamp: never exceed the duration
+	$log->info("PROGRESS_REPORT_SENT paused=" . ($paused ? 1 : 0) .
+		" progress_ms=$prog duration_ms=$dur " . ($why || '') . " corr=g$generation");
 	Plugins::YandexConnect::Supervisor::rpc('ynison.report',
 		{ paused => $paused ? 1 : 0,
 		  progress_ms => $prog,
