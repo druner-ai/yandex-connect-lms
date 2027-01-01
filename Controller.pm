@@ -125,6 +125,7 @@ my $deferredQIdx = -1;
 my %deferredPl   = ();     # playable data to dispatch on resume
 my $deferredAckAt = 0;     # epoch of the last deferred ACK (re-ack pacing)
 my $pendingSeekSec = 0;    # frame-position seek to apply on confirmed PLAYING
+my $seekAppliedAt = 0;     # epoch of the last applied seek (post-seek report)
 
 sub state        { return $state }
 sub cloud_active { return $cloudActive }
@@ -301,7 +302,7 @@ sub test_reset {
 	$ynisonReportedPaused = -1;
 	$mirrorPausedByUs = 0;
 	$deferredKey = ''; $deferredQIdx = -1; %deferredPl = (); $deferredAckAt = 0;
-	$pendingSeekSec = 0;
+	$pendingSeekSec = 0; $seekAppliedAt = 0;
 	@expectedEvents = ();
 	if ($client) { Plugins::YandexConnect::QueueGuard::clear($client); }
 	for my $op (keys %opaque) { delete $opaque{$op}; }
@@ -444,8 +445,10 @@ sub _observerTick {
 	# 0.0.26 heartbeat: while WE own the active session the app expects
 	# periodic status from the active device (reference clients send it
 	# every ~30 s; silent active devices get their transfer revoked).
-	# We pace at 15 s; foreign ownership stays silent by design.
-	if ($ownState eq 'OWNED' && $ynisonActive && $ynisonItem && $ynisonConnected
+	# We pace at 15 s; foreign ownership stays silent by design. A
+	# deferred handoff owns the reporting (re-ACK below) — never mix the
+	# old item's status into the new session (astra-6.3 P0).
+	if ($deferredKey eq '' && $ownState eq 'OWNED' && $ynisonActive && $ynisonItem && $ynisonConnected
 			&& $ynisonDurMs > 0 && (time() - $lastReportAt) >= 15) {
 		my $hbPaused = $ynisonPaused ? 1 : 0;
 		my $hbProg = (defined $elapsed && $elapsed =~ /^\d/ && $elapsed > 0)
@@ -681,16 +684,28 @@ sub _playbackWatch {
 					# "started" only here: LMS plays our item and moves.
 					$log->info("started item=$watchItem url=$watchCurrent " .
 						"client=" . $watchClientId . " epoch=$epoch generation=$generation corr=g$generation");
-					_report_to_ynison(0, int($elapsed * 1000), int($durationSec * 1000), 'playback confirmed')
-						if $ynisonActive && $ynisonItem;
-					# F2b: apply the frame-position seek now that playback
-					# is confirmed playing (earlier seeks are ignored).
+					# F2b/F7: if a frame-position seek is pending, apply it
+					# FIRST and report only after it lands — publishing
+					# "playback confirmed" at 0 ms before the seek would
+					# roll the app position back to the track start
+					# (astra-6.3 P0: report-before-seek).
 					if ($pendingSeekSec > 0) {
 						my $sk = $pendingSeekSec;
 						$pendingSeekSec = 0;
+						$seekAppliedAt = time();
 						$log->info("ynison: position seek -> ${sk}s corr=g$generation");
 						_exec($client, 'time', $sk);
+					} else {
+						_report_to_ynison(0, int($elapsed * 1000), int($durationSec * 1000), 'playback confirmed')
+							if $ynisonActive && $ynisonItem;
 					}
+				}
+				# Seek landed: publish the post-seek position once it is
+				# reflected in the player status (>=1s after the command).
+				if ($seekAppliedAt > 0 && (time() - $seekAppliedAt) >= 1 && $elapsed > 0) {
+					$seekAppliedAt = 0;
+					_report_to_ynison(0, int($elapsed * 1000), int($durationSec * 1000), 'post-seek position')
+						if $ynisonActive && $ynisonItem;
 				}
 			}
 			$watchLastPos = $elapsed;
@@ -1115,8 +1130,11 @@ sub _apply_ynison_state {
 
 	$ynisonActive   = $activeNow;
 	$ynisonPaused   = $d->{paused} ? 1 : 0;
-	$ynisonDurMs    = $d->{duration_ms} || 0;
-	$ynisonProgressMs = $d->{progress_ms} || 0;
+	# F2b: absent fields must NOT zero the known position/duration — a
+	# resume frame without progress would otherwise destroy the deferred
+	# handoff position (astra-6.3 P0: "потеря позиции при Resume без полей").
+	$ynisonDurMs    = $d->{duration_ms} if defined $d->{duration_ms} && $d->{duration_ms} > 0;
+	$ynisonProgressMs = $d->{progress_ms} if defined $d->{progress_ms} && $d->{progress_ms} > 0;
 	my $pl = $d->{playable} || {};
 	# NOTE: perl falsy trap — "0" || '' yields ''. playable_id must be
 	# taken by definedness, a numeric "0" is a legal sentinel (tests).
@@ -1126,6 +1144,20 @@ sub _apply_ynison_state {
 	$lastReceivedPlayable = $playableId;
 	$lastReceivedQueueIdx = $qIdx;
 	$corr = 'g' . $generation;
+
+	# F2b: deactivation discards a deferred paused handoff BEFORE any
+	# early return (including the no-bound-client latch below), and
+	# cancels an in-flight prepare (astra-6.3 P0: late prepare survives
+	# deactivation and plays after the cancel).
+	if (!$ynisonActive) {
+		$deferredKey = '';
+		$deferredQIdx = -1;
+		%deferredPl = ();
+		if ($state eq 'PREPARING') {
+			$generation++;
+			$log->info("ynison: inactive during prepare -> prepare cancelled corr=g$generation");
+		}
+	}
 
 	# F1: the CONFIGURED player only — watchClientId must never override it.
 	my $client = _bound_client();
@@ -1150,11 +1182,6 @@ sub _apply_ynison_state {
 	# The session moved away from our device. Only stop OUR item, and
 	# only when the current item is really ours (F4: never stop foreign).
 	if (!$ynisonActive) {
-		# F2b: a deferred paused handoff is discarded silently — nothing
-		# was ever sent to LMS, so there is nothing to undo.
-		$deferredKey = '';
-		$deferredQIdx = -1;
-		%deferredPl = ();
 		if ($ownState eq 'OWNED' || $ownState eq 'CLAIM_PENDING') {
 			if ($ownState eq 'OWNED' && _is_ours($client)) {
 				$log->info("ynison: device no longer active -> local stop (ours) corr=$corr");

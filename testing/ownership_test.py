@@ -525,7 +525,7 @@ def _t14_body():
         time.sleep(1.0)
     el0 = samples[2][1]; elN = samples[-1][1]
     wall = samples[-1][0]
-    ok = ok and elN > el0 + 25, f"elapsed advanced only {elN - el0:.1f}s in {wall:.0f}s wall"
+    ok = ok and (elN > el0 + 25)   # bool only — a tuple here would be truthy
     monotonic = all(samples[i][1] >= samples[i - 1][1] - 0.6 for i in range(1, len(samples)))
     ok = ok and monotonic
     rate = (elN - el0) / max(wall - samples[2][0], 1)
@@ -687,22 +687,27 @@ def t20_pause_resume_matrix():
     sub.append(("S3 pause->resume before sound", ok, f"mode={player_mode(MAC)} own={own()}"))
 
     # S4 (F2b): paused handoff is DEFERRED — no LMS commands until resume.
-    # The frame position must be ACKed, the player left untouched.
+    # Target 35 s on a 60 s track: unreachable naturally from 0 in the
+    # window, so a real seek must JUMP there (astra-6.3: a natural grow
+    # to 4.5 s passed before — false PASS).
     do_reset()
-    inject_frame(frame(300, active=1, paused=1, prog=5000, title="S4"))
+    inject_frame(frame(300, active=1, paused=1, prog=35000, title="S4"))
     ok = wait_for(lambda: log_count("DEFERRED (no LMS commands until resume") > 0,
                   10, desc="S4 deferred")
     ok = ok and log_count("paused handoff ACK (deferred)") > 0
+    ack_lines = log_grep("paused handoff ACK (deferred)")
+    ok = ok and re.search(r"progress_ms=35000", ack_lines) is not None
     time.sleep(2.5)
     ok = ok and not current_url(MAC).startswith("yc://")
-    inject_frame(frame(None, active=1, paused=0, prog=5000))
+    inject_frame(frame(None, active=1, paused=0, prog=35000))
     ok = ok and wait_for(lambda: current_url(MAC).startswith("yc://")
                          and player_mode(MAC) == "play", 15, desc="S4 resumed url+play")
-    # The stand player may route via the LMS proxy after a stop (slow
-    # track_start) — wait for the PLAYING-confirmed seek, then position.
-    ok = ok and wait_for(lambda: log_count("position seek -> 5s") > 0, 15, desc="S4 seek applied")
-    ok = ok and wait_for(lambda: elapsed_time() >= 4.5, 10, desc="S4 position after seek")
-    sub.append(("S4 paused handoff deferred -> resume", ok,
+    ok = ok and wait_for(lambda: elapsed_time() >= 34, 8, desc="S4 seek jump to 35s")
+    ok = ok and wait_for(lambda: log_count("post-seek position") > 0, 6, desc="S4 post-seek report")
+    psl = log_grep("post-seek position")
+    pm = re.search(r"progress_ms=(\d+)", psl)
+    ok = ok and (pm is not None and int(pm.group(1)) >= 34000)
+    sub.append(("S4 paused handoff deferred -> resume+seek", ok,
                 f"url={current_url(MAC)} mode={player_mode(MAC)} elapsed={elapsed_time():.1f}s"))
 
     # S5: pause current track, then a NEW track arrives while paused -> resume
@@ -716,6 +721,8 @@ def t20_pause_resume_matrix():
     ok = wait_for(lambda: log_count("DEFERRED (no LMS commands until resume") > 0,
                   10, desc="S5b deferred")
     inject_frame(frame(None, active=1, paused=0))
+    ok = ok and wait_for(lambda: log_count("ynison: playing track=202") > c0, 15,
+                         desc="S5b dispatched (202)")
     ok = ok and wait_for(lambda: current_url(MAC).startswith("yc://")
                          and player_mode(MAC) == "play", 15, desc="S5 resumed 202")
     sub.append(("S5 pause -> track change -> resume", ok, f"mode={player_mode(MAC)}"))
@@ -832,6 +839,7 @@ def t22_progress_report_delivery():
     if m:
         paused_ok = m.group(1) == "0"    # playing report: not paused
         prog = int(m.group(2)); dur = int(m.group(3))
+        ok = ok and paused_ok            # the paused flag is part of the criterion
         ok = ok and dur == 60000 and 0 <= prog <= 60000
         ok = ok and m.group(4) == "fixture-mock"
         detail = (f"paused={m.group(1)} progress_ms={prog} duration_ms={dur} "

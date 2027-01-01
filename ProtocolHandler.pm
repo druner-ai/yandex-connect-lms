@@ -118,6 +118,16 @@ sub getNextTrack {
 	eval {
 		$track->audio_offset(0)            if $track->can('audio_offset');
 		$track->audio_size($resolved->{size} || 0) if $track->can('audio_size');
+		# 0.0.26 F7 (astra-6.3 P0): StreamingController restarts the whole
+		# stream when Song::duration is unknown; HTTP offset math also
+		# needs the bitrate. Without these a seek lands at 0 (range=0-).
+		my $durSec = ($resolved->{duration_ms} || 0) / 1000;
+		$song->duration($durSec) if $song->can('duration') && $durSec > 0;
+		my $size = $resolved->{size} || 0;
+		my $br = ($size > 0 && $durSec > 0) ? int($size * 8 / $durSec) : 0;
+		my $rateHz = $resolved->{rate_hz} || 0;
+		$br ||= int($rateHz * ($resolved->{bits} || 16) * ($resolved->{channels} || 2)) if $rateHz;
+		$song->bitrate($br) if $song->can('bitrate') && $br > 0;
 	};
 
 	# RESOLVED: the logical URI now has a physical stream URL.
