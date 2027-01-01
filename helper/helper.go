@@ -345,9 +345,14 @@ func (h *helper) cmdYnisonReport(req *request) {
 	paused := pausedN != 0
 	progressMS := parseInt64("progress_ms")
 	durationMS := parseInt64("duration_ms")
+	var interception string
+	_ = json.Unmarshal(raw["interception"], &interception)
+	var confirmN int
+	_ = json.Unmarshal(raw["confirm_active"], &confirmN)
 	h.mu.Lock()
 	yn := h.ynison
 	deviceID := h.deviceID
+	title := h.deviceName
 	h.mu.Unlock()
 	if yn == nil {
 		// 0.0.25: on the fixture stand there is no live Ynison channel —
@@ -356,14 +361,16 @@ func (h *helper) cmdYnisonReport(req *request) {
 		// end. The release/live path is unchanged (AUTH_REQUIRED).
 		if h.mode() == "fixture" {
 			fmt.Fprintf(os.Stderr,
-				"[fixture-mock-transport] ynison.report received paused=%v progress_ms=%d duration_ms=%d -> mock WS write OK\n",
-				paused, progressMS, durationMS)
+				"[fixture-mock-transport] ynison.report received paused=%v progress_ms=%d duration_ms=%d interception=%q confirm_active=%d -> mock WS write OK\n",
+				paused, progressMS, durationMS, interception, confirmN)
 			h.sendEvent("ynison_report_transport", map[string]any{
-				"paused":      paused,
-				"progress_ms": progressMS,
-				"duration_ms": durationMS,
-				"transport":   "fixture-mock",
-				"raw":         string(req.Data),
+				"paused":         paused,
+				"progress_ms":    progressMS,
+				"duration_ms":    durationMS,
+				"interception":   interception,
+				"confirm_active": confirmN,
+				"transport":      "fixture-mock",
+				"raw":            string(req.Data),
 			})
 			h.sendResponse(req, true, map[string]any{"ok": true, "transport": "fixture-mock"}, nil)
 			return
@@ -377,7 +384,17 @@ func (h *helper) cmdYnisonReport(req *request) {
 		Paused:        paused,
 		PlaybackSpeed: 1,
 	}
-	if err := yn.send(ynisonStatusRequest(deviceID, st)); err != nil {
+	var out ynisonRequest
+	if confirmN != 0 {
+		// Active-confirmation path (0.0.26): a handoff must be ANSWERED
+		// as an active player, not as a passive status observer. The app
+		// otherwise treats the transfer as failed and revokes it after
+		// the takeover timeout (~10 s, MarshalX _TAKEOVER_TIMEOUT_MS).
+		out = ynisonFullStateRequest(deviceID, title, true, st, interception)
+	} else {
+		out = ynisonStatusRequest(deviceID, st, interception)
+	}
+	if err := yn.send(out); err != nil {
 		h.sendResponse(req, false, nil, &ipcError{Code: "YNS_DISCONNECTED", Detail: err.Error()})
 		return
 	}
@@ -415,7 +432,7 @@ func (h *helper) cmdYnisonCommand(req *request) {
 		err = yn.send(ynisonStatusRequest(deviceID, &ynisonStatus{
 			ProgressMS: st.ProgressMS, DurationMS: st.DurationMS,
 			Paused: paused, PlaybackSpeed: 1,
-		}))
+		}, ""))
 	case "next":
 		req2, ok := ynisonChangeTrackRequest(deviceID, state.PlayerState, 1)
 		if !ok {

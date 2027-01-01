@@ -110,6 +110,8 @@ my $ynisonItem     = '';  # handle currently driven by ynison
 my $ynisonProgressMs = 0; # last known position from the server frame
 my $ynisonStateSeen = 0;  # diag counter for throttled logging
 my $ynisonLastReport = '-'; # last progress report sent / skip reason (observer)
+my $lastReportAt = 0;       # epoch of the last PutYnisonState sent (heartbeat pacing)
+my $lastResumeAt = 0;       # epoch of the last resume command (pause-in-flight anti-race)
 
 sub state        { return $state }
 sub cloud_active { return $cloudActive }
@@ -423,6 +425,21 @@ sub _observerTick {
 		" ownership=$ownState dispatch=$state proto=$proto" .
 		" title='$title' mode=$mode elapsed=$elapsed" .
 		" report=$ynisonLastReport corr=g$generation");
+
+	# 0.0.26 heartbeat: while WE own the active session the app expects
+	# periodic status from the active device (reference clients send it
+	# every ~30 s; silent active devices get their transfer revoked).
+	# We pace at 15 s; foreign ownership stays silent by design.
+	if ($ownState eq 'OWNED' && $ynisonActive && $ynisonItem && $ynisonConnected
+			&& $ynisonDurMs > 0 && (time() - $lastReportAt) >= 15) {
+		my $hbPaused = $ynisonPaused ? 1 : 0;
+		my $hbProg = (defined $elapsed && $elapsed =~ /^\d/ && $elapsed > 0)
+			? int($elapsed * 1000)
+			: int($ynisonProgressMs || 0);   # last frame-known position, never a fake 0
+		$hbProg = $ynisonDurMs if $hbProg > $ynisonDurMs;
+		_report_to_ynison($hbPaused, $hbProg, $ynisonDurMs, 'heartbeat');
+	}
+
 	Slim::Utils::Timers::setTimer(undef, time() + 10, \&_observerTick);
 }
 
@@ -567,7 +584,11 @@ sub _playbackWatch {
 	# hammering the player every watch tick.
 	if ($ynisonActive && $watchItem && _is_ours($client)) {
 		if ($ynisonPaused && !$paused) {
-			if (time() - $reconcileLast >= 2) {
+			# 0.0.26 anti-race: never fire a pause right after a resume —
+			# a pause command still in flight to LMS would land AFTER the
+			# resume and re-pause the player (observed: T14 takeover
+			# flake). Hold off until the resume has settled.
+			if ((time() - $lastResumeAt) >= 1.5 && time() - $reconcileLast >= 2) {
 				$log->info("ynison: desired paused reconcile -> pause corr=g$generation");
 				_exec($client, 'pause', '1');
 				$mirrorPausedByUs = 1;
@@ -577,9 +598,25 @@ sub _playbackWatch {
 		} elsif (!$ynisonPaused && $paused && $mirrorPausedByUs) {
 			$log->info("ynison: desired paused reconcile -> resume corr=g$generation");
 			_exec($client, 'pause', '0');
+			$lastResumeAt = time();
 			$mirrorPausedByUs = 0;
 			$paused = 0;
 			$reconcileLast = 0;
+			# A pause we sent earlier may still be in flight to LMS and
+			# would land AFTER this resume. Schedule a compensating check:
+			# if the player is paused again shortly, resume it once more.
+			my $resumeGen = $generation;
+			Slim::Utils::Timers::setTimer(undef, time() + 0.8, sub {
+				my $c = _bound_client();
+				return unless $c && $ynisonItem && _is_ours($c);
+				return if $ynisonPaused;
+				if ($c->isPaused()) {
+					$log->info("ynison: resume compensation (pause landed after resume) corr=g$resumeGen");
+					_exec($c, 'pause', '0');
+					$lastResumeAt = time();
+					$mirrorPausedByUs = 0;
+				}
+			});
 		}
 	}
 
@@ -868,30 +905,62 @@ sub _launch_prepared {
 		$log->info($snap ? "SNAPSHOT_CAPTURED corr=g$generation" : "SNAPSHOT_SKIPPED (empty queue) corr=g$generation");
 	}
 
-	my $ok = eval {
-		# Isolate the queue: the old playlist must not survive our item,
-		# otherwise LMS auto-advances into foreign tracks when it ends.
-		_exec($client, 'playlist', 'clear');
-		_exec($client, 'playlist', 'play', $playUrl);
-		1
-	};
-	if (!$ok || $@) {
-		set_state('FAILED');
-		_set_own('FAILED', 'dispatch failed');
-		$log->error("dispatch failed: $@ corr=g$generation");
-		_watch_disarm('dispatch failed');
-		return;
-	}
-
-	# Paused handoff: hold the player at the app's position and confirm
-	# the paused state to the server right away — silence here makes the
-	# app abandon the device within ~1s.
+	# Paused handoff (0.0.26): load the track WITHOUT a play command —
+	# the app hands over a paused session and a play would (a) make sound
+	# the app did not ask for and (b) wake foreign LMS plugins that react
+	# to play. Hold the player paused at the app's position instead.
 	if ($ynisonPaused) {
-		_exec($client, 'pause', '1');
-		_exec($client, 'time', int($ynisonProgressMs / 1000)) if $ynisonProgressMs > 0;
+		my $ok = eval {
+			# Isolate the queue: the old playlist must not survive our item,
+			# otherwise LMS auto-advances into foreign tracks when it ends.
+			_exec($client, 'playlist', 'clear');
+			_exec($client, 'playlist', 'add', $playUrl);
+			# 0.0.26 F2 (P0, astra-6.3 validation): `playlist index` WITHOUT
+			# _noplay calls controller->play() internally (LMS 9.0.3
+			# Commands.pm playlistJumpCommand) — the track would START
+			# despite the paused handoff. The correct no-start load is
+			# `playlist jump <idx> <fadein> noplay`: on a stopped player it
+			# only resetSongqueue()s. If a foreign source is still playing,
+			# stop it — the session was handed to us, and we must not let
+			# foreign audio keep running under our ownership.
+			_exec($client, 'stop') if !$client->isStopped();
+			_exec($client, 'playlist', 'jump', 0, 0, 'noplay');
+			_exec($client, 'time', int($ynisonProgressMs / 1000)) if $ynisonProgressMs > 0;
+			_exec($client, 'pause', '1');
+			1
+		};
+		if (!$ok || $@) {
+			set_state('FAILED');
+			_set_own('FAILED', 'dispatch failed');
+			$log->error("dispatch failed: $@ corr=g$generation");
+			_watch_disarm('dispatch failed');
+			return;
+		}
 		$mirrorPausedByUs = 1;
-		_report_to_ynison(1, $ynisonProgressMs, $ynisonDurMs, 'paused handoff ACK')
-			if $ynisonActive && $ynisonItem;
+		# 0.0.26: answer the handoff promptly with a truthful status report.
+		# (astra-6.3 validation: no automatic INTERCEPT_EAGER and no partial
+		# updateFullState in the ACK — V1Adapter accepts the handed-over
+		# state and publishes a status; eager interception would re-take
+		# activity the user may already have revoked.)
+		if ($ynisonActive && $ynisonItem) {
+			_report_to_ynison(1, $ynisonProgressMs, $ynisonDurMs,
+				'paused handoff ACK');
+		}
+	} else {
+		my $ok = eval {
+			# Isolate the queue: the old playlist must not survive our item,
+			# otherwise LMS auto-advances into foreign tracks when it ends.
+			_exec($client, 'playlist', 'clear');
+			_exec($client, 'playlist', 'play', $playUrl);
+			1
+		};
+		if (!$ok || $@) {
+			set_state('FAILED');
+			_set_own('FAILED', 'dispatch failed');
+			$log->error("dispatch failed: $@ corr=g$generation");
+			_watch_disarm('dispatch failed');
+			return;
+		}
 	}
 
 	set_state('DISPATCHED');
@@ -1120,6 +1189,7 @@ sub _apply_ynison_state {
 	} elsif (!$ynisonPaused && $state =~ /^(PAUSED|ENQUEUED|DISPATCHED|PREPARED|STREAM_OPENED)$/) {
 		$log->info("ynison: remote resume -> local resume corr=$corr");
 		_exec($client, 'pause', '0');
+		$lastResumeAt = time();
 		$mirrorPausedByUs = 0;
 	}
 }
@@ -1182,7 +1252,8 @@ sub _bound_client {
 # produced when the item wasn't bound yet. Such a report kills the whole
 # session ("Playing progress = N can't be greater than duration = 0").
 sub _report_to_ynison {
-	my ($paused, $progressMs, $durationMs, $why) = @_;
+	my ($paused, $progressMs, $durationMs, $why, $interception, $confirmActive) = @_;
+	$interception = $interception || '';
 	my $dur = int($durationMs || 0);
 	my $prog = int($progressMs || 0);
 	if ($dur <= 0) {                    # no duration -> cannot report safely
@@ -1191,13 +1262,18 @@ sub _report_to_ynison {
 		return;
 	}
 	$prog = $dur if $prog > $dur;       # clamp: never exceed the duration
+	$lastReportAt = time();
 	$ynisonLastReport = ($paused ? 'paused' : 'playing') . " progress=$prog/$dur";
 	$log->info("PROGRESS_REPORT_SENT paused=" . ($paused ? 1 : 0) .
-		" progress_ms=$prog duration_ms=$dur " . ($why || '') . " corr=g$generation");
+		" progress_ms=$prog duration_ms=$dur " . ($why || '') .
+		" interception=" . ($interception || '-') .
+		" confirm=" . ($confirmActive ? 1 : 0) . " corr=g$generation");
 	Plugins::YandexConnect::Supervisor::rpc('ynison.report',
 		{ paused => $paused ? 1 : 0,
 		  progress_ms => $prog,
-		  duration_ms => $dur },
+		  duration_ms => $dur,
+		  interception => $interception,
+		  confirm_active => $confirmActive ? 1 : 0 },
 		sub {});
 }
 

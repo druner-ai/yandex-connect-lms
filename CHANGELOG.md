@@ -1,5 +1,83 @@
 # CHANGELOG — YandexConnect LMS Plugin
 
+## 0.0.26 — Handoff Hold: interception, active confirmation, heartbeat (2027-01-01)
+
+**Причина:** живой тест 0.0.25 на проде: paused-хэндофф держался ~11 с, затем
+приложение отзывало воспроизведение на телефон с обнулением позиции. Ресёрч
+(эталоны MarshalX/yandex-music-api, music-assistant, jrfrigat/YandexMusic,
+trudenboy/ma-provider-yandex-ynison) показал: таймаут — логический, не
+транспортный: `_TAKEOVER_TIMEOUT_MS = 10_000` в эталонной сессии; наш
+`updatePlayingStatus` без тактики перехвата трактовался как пассивный статус.
+Полный разбор: `research/HANDOFF_REVOKE_RESEARCH_0.0.25.md`.
+
+### H1 — Тактика перехвата активности
+- `helper/ynison.go`: `ynisonStatusRequest` и `ynisonFullStateRequest` принимают
+  `interception` и шлют `activityInterceptionType` (+ `playerActionTimestampMs`).
+- Команды pause/resume активного устройства (ynison.command) шлются с
+  `INTERCEPT_EAGER`.
+
+### H2 — Подтверждение активности при хэндоффе
+- `helper/helper.go` (`cmdYnisonReport`): флаг `confirm_active=1` → вместо
+  пассивного статуса отправляется `updateFullState` с `isCurrentlyActive=true`
+  и нашим playingStatus (очередь не передаётся — proto3: отсутствие = без
+  изменений). Холодный старт по-прежнему шлёт полный updateFullState с
+  пустой очередью.
+
+### H3 — Heartbeat активного владельца
+- `Controller.pm` (`_observerTick`): при `OWNED + ynisonActive` статус шлётся
+  не реже раза в 15 с (эталоны — каждые 30 с; тишина активного устройства
+  провоцирует отзыв). Чужая сессия — молчим (F3/F4 не нарушены).
+
+### H4 — Paused-хэндофф без команды play
+- `Controller.pm` (`_launch_prepared`): при paused=1 трек грузится через
+  `playlist clear → add → index 0 → pause → time` БЕЗ `play` — звук не
+  запускается без команды приложения, чужие LMS-плагины, реагирующие на
+  play, не будятся (QobuzConnect не трогается никакими действиями).
+- ACK хэндоффа: `INTERCEPT_EAGER` + `confirm_active=1` (см. H1/H2).
+
+### H5 — Анти-гонка pause/resume (T14-флакость)
+- `Controller.pm` (`_playbackWatch`, `_apply_ynison_state`): pause-reconcile
+  выдерживает паузу >=1.5 c после resume; после resume ставится
+  компенсирующий тик (+0.8 c) — если наша pause, летевшая в LMS, приземлилась
+  после resume и снова затормозила плеер, игра восстанавливается. Устраняет
+  гонку, из-за которой чужой play в тестах T14 изредка не фиксировался как
+  FOREIGN_SOURCE (наша запоздалая `playlist pause` перебивала старт чужого
+  трека). Критерии PASS не менялись.
+
+### Пост-валидация Astra 6.3 (протокольный ревью, 01.01.2027)
+Независимый ревью эталонных реализаций выявил два P0 и несколько P1/P2.
+Полный отчёт субагента: research/ASTRA_0.0.26_VALIDATION.md.
+
+### F1 (P0) — Идентичность устройства (первопричина инцидента)
+- `helper/oauth.go` (`armYnison`): derived deviceID теперь СОХРАНЯЕТСЯ в
+  `h.deviceID`. Раньше регистрация шла с непустым ID, а `is_active`
+  сравнивался с пустым `h.deviceID` — активность трактовалась ЗЕРКАЛЬНО:
+  пустой active_device_id = «мы активны» (диспатч трека, которого никто не
+  передавал), наш собственный ID = «активен кто-то другой» (сворачивание
+  хэндоффа). Объясняет живой тест 13:05:39 (#40 adev=пусто → dispatch) и
+  13:05:50 (#43 adev=2043a964 → stop).
+
+### F2 (P0) — Paused-хэндофф реально без старта
+- `Controller.pm` (`_launch_prepared`): `playlist index` заменён на
+  `stop` (если играет чужое) + `playlist jump 0 0 noplay` + `time` + `pause`.
+  В LMS 9.0.3 `playlist index` без `_noplay` вызывает controller->play
+  (Commands.pm `playlistJumpCommand`) — трек СТАРТОВАЛ вопреки paused.
+
+### F3 (P1) — Без автоматического INTERCEPT_EAGER
+- ACK хэндоффа — обычный `updatePlayingStatus` (без interception, без
+  частичного updateFullState): V1Adapter принимает переданное состояние и
+  публикует статус; EAGER мог отнять активность, уже возвращённую телефону.
+- `helper.go` (ynison.command pause/resume): EAGER убран.
+
+### F4 (P1) — Достоверный heartbeat
+- `Controller.pm` (`_observerTick`): heartbeat только при `ynisonConnected`;
+  позиция — elapsed>0 ? elapsed : последняя позиция из кадра (не фейковый 0).
+
+### F5 (P2) — Канонизация wire-формата
+- rid — UUIDv4 (crypto/rand); `device.info.type` = «WEB» (имя enum);
+  `playerActionTimestampMs` = 0 при холодном старте (нет предшествующего
+  действия), текущее время — при статусах.
+
 ## 0.0.25 — Playback Ownership & State Synchronization (2027-01-01)
 
 **Цель:** исправить дефекты владения воспроизведением F1–F8 из аудита

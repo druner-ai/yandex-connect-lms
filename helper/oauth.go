@@ -168,7 +168,15 @@ func (h *helper) armYnison(tok *oauthTokenResponse) {
 	}
 	h.mu.Unlock()
 	if deviceID == "" {
+		// 0.0.26 F1 (P0, astra-6.3 validation): the derived ID must become
+		// THE identity everywhere. h.deviceID stays empty unless we store
+		// it here, so is_active (helper.go) compared against "" and every
+		// handoff frame was misread mirror-like: empty active_device meant
+		// "we are active", our own real ID meant "someone else is".
 		deviceID = h.deriveDeviceID(tok)
+		h.mu.Lock()
+		h.deviceID = deviceID
+		h.mu.Unlock()
 	}
 	h.ynison = newYnisonClient(deviceID, title, tok.AccessToken)
 

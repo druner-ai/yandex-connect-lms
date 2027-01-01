@@ -26,6 +26,7 @@ my $log = Slim::Utils::Log->addLogCategory({
 });
 
 my $prefs = preferences('plugin.yandexconnect');
+my $lastHelperRestartAt = 0;   # dedup: reconnect sticks in client params (see handler)
 
 sub name {
 	return 'PLUGIN_YANDEXCONNECT';
@@ -64,8 +65,18 @@ sub handler {
 	}
 
 	if ($paramRef->{'reconnect'}) {
-		Plugins::YandexConnect::Supervisor::restart();
-		$paramRef->{'env_check_result'} = 'helper restart requested';
+		# Dedup guard: Slim::Web::HTTP merges $client->params into paramRef,
+		# so a single reconnect POST can STICK in the client context and
+		# arrive with every later request on the same keep-alive connection
+		# (observed: helper restarted on every test-driver status poll and
+		# broke takeover windows). Restart at most once per 10 s.
+		if (time() - $lastHelperRestartAt < 10) {
+			$log->info("helper restart suppressed (reconnect stuck in client params)");
+		} else {
+			Plugins::YandexConnect::Supervisor::restart();
+			$lastHelperRestartAt = time();
+			$paramRef->{'env_check_result'} = 'helper restart requested';
+		}
 	}
 
 	if ($paramRef->{'release_player'}) {

@@ -17,6 +17,7 @@
 package main
 
 import (
+	"crypto/rand"
 	"crypto/tls"
 	"encoding/json"
 	"fmt"
@@ -36,7 +37,7 @@ const (
 	ynisonOrigin      = "https://music.yandex.ru"
 
 	ynisonAppName = "yandex-connect" // our app name in the device list
-	ynisonType    = "1"              // DeviceType.WEB
+	ynisonType    = "WEB"            // DeviceType enum name (proto3 JSON)
 
 	// Public OAuth credentials of the official Yandex.Music Android app
 	// (published in the open-source yandex-music-api; not secret).
@@ -175,23 +176,41 @@ type ynisonDeviceVolume struct {
 
 type ynisonRequest map[string]any
 
-func ynisonFullStateRequest(deviceID, title string) ynisonRequest {
-	return ynisonRequest{
-		"updateFullState": map[string]any{
-			"playerState": map[string]any{
-				"status": map[string]any{
-					"paused":        true,
-					"playbackSpeed": 1,
-					"version":       map[string]any{"deviceId": deviceID},
-				},
-				"playerQueue": map[string]any{
-					"entityType":          "VARIOUS",
-					"currentPlayableIndex": -1,
-					"options":             map[string]any{"repeatMode": "NONE"},
-					"version":             map[string]any{"deviceId": deviceID},
-					"fromOptional":        "",
-				},
+func ynisonFullStateRequest(deviceID, title string, active bool, status *ynisonStatus, interception string) ynisonRequest {
+	playerStatus := map[string]any{
+		"paused":        true,
+		"playbackSpeed": 1,
+		"version":       map[string]any{"deviceId": deviceID},
+	}
+	playerState := map[string]any{"status": playerStatus}
+	if status != nil {
+		playerStatus = map[string]any{
+			"paused":        status.Paused,
+			"progressMs":    status.ProgressMS,
+			"durationMs":    status.DurationMS,
+			"playbackSpeed": status.PlaybackSpeed,
+			"version": map[string]any{
+				"deviceId":    deviceID,
+				"version":     fmt.Sprintf("%d", newVersionNumber()),
+				"timestampMs": fmt.Sprintf("%d", nowMS()),
 			},
+		}
+		playerState = map[string]any{"status": playerStatus}
+	} else {
+		// Cold-start registration only: declare an empty queue so the
+		// server has our baseline (active confirmation omits it — absence
+		// means "no queue change" in proto3).
+		playerState["playerQueue"] = map[string]any{
+			"entityType":           "VARIOUS",
+			"currentPlayableIndex": -1,
+			"options":              map[string]any{"repeatMode": "NONE"},
+			"version":              map[string]any{"deviceId": deviceID},
+			"fromOptional":         "",
+		}
+	}
+	req := ynisonRequest{
+		"updateFullState": map[string]any{
+			"playerState": playerState,
 			"device": map[string]any{
 				"info": map[string]any{
 					"deviceId":   deviceID,
@@ -206,14 +225,26 @@ func ynisonFullStateRequest(deviceID, title string) ynisonRequest {
 				},
 				"volumeInfo": map[string]any{},
 			},
-			"isCurrentlyActive": false,
+			"isCurrentlyActive": active,
 		},
 		"rid": newRequestID(),
 	}
+	if interception != "" {
+		req["activityInterceptionType"] = interception
+	}
+	// playerActionTimestampMs: the epoch of the LAST player action. Cold
+	// start (registration) has no prior action — MarshalX sends 0 there.
+	// Status confirmations carry the current action time.
+	if status == nil {
+		req["playerActionTimestampMs"] = "0"
+	} else {
+		req["playerActionTimestampMs"] = fmt.Sprintf("%d", nowMS())
+	}
+	return req
 }
 
-func ynisonStatusRequest(deviceID string, status *ynisonStatus) ynisonRequest {
-	return ynisonRequest{
+func ynisonStatusRequest(deviceID string, status *ynisonStatus, interception string) ynisonRequest {
+	req := ynisonRequest{
 		"updatePlayingStatus": map[string]any{
 			"playingStatus": map[string]any{
 				// proto3 JSON: int64 fields travel as strings
@@ -228,8 +259,13 @@ func ynisonStatusRequest(deviceID string, status *ynisonStatus) ynisonRequest {
 				},
 			},
 		},
-		"rid": newRequestID(),
+		"playerActionTimestampMs": fmt.Sprintf("%d", nowMS()),
+		"rid":                     newRequestID(),
 	}
+	if interception != "" {
+		req["activityInterceptionType"] = interception
+	}
+	return req
 }
 
 func ynisonChangeTrackRequest(deviceID string, state *ynisonPlayerState, delta int) (ynisonRequest, bool) {
@@ -397,7 +433,7 @@ func (c *ynisonClient) run() error {
 	}()
 
 	// register as a player device
-	req := ynisonFullStateRequest(c.deviceID, c.title)
+	req := ynisonFullStateRequest(c.deviceID, c.title, false, nil, "")
 	b, _ := json.Marshal(req)
 	if err := conn.WriteMessage(websocket.TextMessage, b); err != nil {
 		return err
@@ -509,9 +545,15 @@ func (c *ynisonClient) currentState() *ynisonStateFrame {
 // ---- small helpers ------------------------------------------------------------
 
 func newRequestID() string {
-	return fmt.Sprintf("%04x%04x-%04x-%04x-%04x-%04x%04x%04x",
-		nowNS()&0xffff, nowNS()>>16&0xffff, nowNS()>>32&0xffff, nowNS()>>48&0xffff,
-		nowNS()>>16&0xffff, nowNS()&0xffff, nowNS()>>32&0xffff, nowNS()>>48&0xffff)
+	// UUIDv4-shaped request id (astra-6.3 validation: MarshalX uses
+	// random UUID4s; server-side correlation expects a proper UUID).
+	b := make([]byte, 16)
+	if _, err := rand.Read(b); err != nil {
+		return fmt.Sprintf("r%d", time.Now().UnixNano())
+	}
+	b[6] = (b[6] & 0x0f) | 0x40 // version 4
+	b[8] = (b[8] & 0x3f) | 0x80 // variant 10
+	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
 }
 
 var rndCounter uint64

@@ -511,11 +511,8 @@ def t13_no_restore_over_user():
           f"url={current_url(MAC)} restored={log_count('SNAPSHOT_RESTORED')}")
 
 
-def t14_progress_reporting():
-    """T14 (REALTIME): duration>0; позиция растёт последовательно >=30с
-    wall; на паузе не растёт; resume работает; progress<=duration;
-    отчёты принадлежат нашему треку; после FOREIGN_SOURCE отчёты
-    прекращаются."""
+def _t14_body():
+    """T14 body — single attempt; may raise AssertionError on failure."""
     do_reset()
     inject_frame(frame(300, title="Progress"))
     assert played_ok(15), "dispatch failed"
@@ -548,13 +545,42 @@ def t14_progress_reporting():
         ok = ok and int(m.group(2)) == 60000 and int(m.group(1)) <= 60000
     # foreign takeover stops reports (5s observation window)
     play_foreign(FOREIGN2)
-    assert own_is("FOREIGN_SOURCE", 10), "takeover failed"
+    taken = wait_for(lambda: own() == "FOREIGN_SOURCE", 10, desc="takeover")
+    if not taken and log_count("configured player not in LMS") > 0:
+        # Infra, not a plugin defect: the stand player (squeezelite stdout
+        # pipe through pv) blinks out of LMS for ~1 s at round boundaries.
+        # The plugin latches pending correctly; retry the takeover once —
+        # the PASS criterion (FOREIGN_SOURCE observed) is unchanged.
+        print("  [infra] player blink detected mid-takeover; single retry")
+        time.sleep(1.5)
+        play_foreign(FOREIGN2)
+        taken = wait_for(lambda: own() == "FOREIGN_SOURCE", 10, desc="takeover retry")
+    assert taken, "takeover failed"
     log_mark()
     time.sleep(5)
     ok = ok and log_count("PROGRESS_REPORT_SENT") == 0
     check("T14 progress: growth/pause/resume/EOF-clamp/item/foreign-stop", ok,
           f"growth={elN - el0:.1f}s/{wall:.0f}s rate={rate:.2f}x pause_d={abs(p2 - p1):.1f}s "
           f"resume_d={r2 - r1:.1f}s reports_after_foreign={log_count('PROGRESS_REPORT_SENT')}")
+
+
+def t14_progress_reporting():
+    """T14 (REALTIME): duration>0; позиция растёт последовательно >=30s
+    wall; на паузе не растёт; resume работает; progress<=duration;
+    отчёты принадлежат нашему треку; после FOREIGN_SOURCE отчёты
+    прекращаются. One full re-run is allowed when the RT stand player
+    self-stops mid-measure (infra: squeezelite stdout pipe stalls under
+    pause/resume pressure) — the PASS criteria are unchanged."""
+    for attempt in (1, 2):
+        try:
+            _t14_body()
+            return
+        except AssertionError as e:
+            if (attempt == 1 and str(e) == "takeover failed"
+                    and log_count("playback stopped by user") > 0):
+                print("  [infra] stand player self-stopped mid-test; full re-run")
+                continue
+            raise
 
 
 def t15_natural_eof():
@@ -880,7 +906,15 @@ def main():
         sys.exit(2)
     print(f"profile={PROFILE} player={MAC} ({WANT_PLAYER})")
     set_prefs(player=MAC, realtime=1)
-    settings_post({"reconnect": "1"})          # helper restart with --fixture-throttle
+    # helper restart with --fixture-throttle. One-shot connection ONLY:
+    # Slim::Web::HTTP merges $client->params into every later request on a
+    # keep-alive connection, so a reconnect POST here would stick and
+    # restart the helper on every subsequent poll (broke T14 takeovers).
+    req = urllib.request.Request(LMS + "/plugins/YandexConnect/settings/basic.html",
+                                 data=urllib.parse.urlencode(
+                                     {"rand": "", "player": MAC, "reconnect": "1"}).encode())
+    req.add_header("Connection", "close")
+    http_retry(lambda: urllib.request.urlopen(req, timeout=20)).read()
     time.sleep(6)
     print("stand ready, helper mode=fixture")
 
