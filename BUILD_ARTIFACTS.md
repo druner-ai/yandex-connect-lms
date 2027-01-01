@@ -143,7 +143,7 @@ F1-F8: ownership state machine, latest-wins, pending latch, QueueGuard-сесс�
 ## 0.0.26 (01.01.2027) — Handoff Hold + протокольные фиксы F1-F5
 | Артефакт | SHA-256 | SHA-1 |
 |---|---|---|
-| YandexConnect-0.0.26.zip (release) | 6d661c8607f4235a7b13c700783609cbfccf69c051155f6394a5e1f76614fa9f | b8e63cabe902d97968d82f714cf2da67f76377a4 |
+| YandexConnect-0.0.26.zip (release) | 8ff5c5c1e22f92d2902ec250ad59e8ff180378cbb65a42882e57a6ab554a71ec | 80496445325ada9edaa05006d1e139d031dd1941 |
 
 H1-H5 (hold-фиксы хэндоффа) + F1-F5 (пост-валидация Astra 6.3):
 F1 идентичность deviceID, F2 jump-noplay без старта, F3 без автоматического
