@@ -139,3 +139,14 @@ SHA-1 релизного ZIP 0.0.24 (для repo.xml): 11986a7c023007a1baf65e892
 F1-F8: ownership state machine, latest-wins, pending latch, QueueGuard-сессия,
 унифицированный _launch_prepared, тест-хуки fixture. НЕ публиковался, на
 прод не устанавливался. См. OWNERSHIP_FIX_REPORT.md / OWNERSHIP_REGRESSION_TESTS.md.
+
+## 0.0.26 (01.01.2027) — Handoff Hold + протокольные фиксы F1-F5
+| Артефакт | SHA-256 | SHA-1 |
+|---|---|---|
+| YandexConnect-0.0.26.zip (release) | 6d661c8607f4235a7b13c700783609cbfccf69c051155f6394a5e1f76614fa9f | b8e63cabe902d97968d82f714cf2da67f76377a4 |
+
+H1-H5 (hold-фиксы хэндоффа) + F1-F5 (пост-валидация Astra 6.3):
+F1 идентичность deviceID, F2 jump-noplay без старта, F3 без автоматического
+INTERCEPT_EAGER, F4 достоверный heartbeat, F5 UUID4-rid/WEB/ts=0.
+Диагностический zip — стенд. RC-репо: packaging/repo-rc3.xml.
+ВАЖНО: sha1 считается от фактически публикуемого ZIP (недетерминизм сборки).
