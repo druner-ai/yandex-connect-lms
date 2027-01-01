@@ -70,8 +70,8 @@ func (ls *liveServer) addr() string {
 }
 
 // prepare resolves a track id to a streamable handle.
-func (ls *liveServer) prepare(trackID, title string, durationMS int64) (*preparedLive, string, error) {
-	fi, err := ls.helper.fetchFileInfo(trackID, "lossless")
+func (ls *liveServer) prepare(trackID, title, auth string, durationMS int64) (*preparedLive, string, error) {
+	fi, err := ls.helper.fetchFileInfo(trackID, "lossless", auth)
 	if err != nil {
 		return nil, "", err
 	}
@@ -86,13 +86,13 @@ func (ls *liveServer) prepare(trackID, title string, durationMS int64) (*prepare
 		if key == nil {
 			return nil, "", fmt.Errorf("file-info: bad encraw key")
 		}
-		src = &encrawSource{url: entry.URL, token: ls.helper.ynison.token,
+		src = &encrawSource{url: entry.URL, token: auth,
 			key: key, ctype: ctype}
 	} else {
-		src = &cdnSource{url: entry.URL, token: ls.helper.ynison.token, ctype: ctype}
+		src = &cdnSource{url: entry.URL, token: auth, ctype: ctype}
 	}
 	// HEAD the CDN for size + type (Authorization required).
-	size, err := ls.headSize(entry.URL)
+	size, err := ls.headSize(entry.URL, auth)
 	if err != nil {
 		return nil, "", err
 	}
@@ -106,7 +106,7 @@ func (ls *liveServer) prepare(trackID, title string, durationMS int64) (*prepare
 
 	ls.mu.Lock()
 	defer ls.mu.Unlock()
-	handle := fmt.Sprintf("l%d-%s", os.Getpid(), shortID(trackID))
+	handle := fmt.Sprintf("l%s-%s", newRequestID(), shortID(trackID))
 	pl := &preparedLive{
 		trackID: trackID, title: title, codec: entry.Codec, ctype: ctype,
 		src: src, size: size, durationMS: durationMS, createdAt: time.Now(),
@@ -115,13 +115,13 @@ func (ls *liveServer) prepare(trackID, title string, durationMS int64) (*prepare
 	return pl, handle, nil
 }
 
-func (ls *liveServer) headSize(rawURL string) (int64, error) {
+func (ls *liveServer) headSize(rawURL, auth string) (int64, error) {
 	reqh, err := http.NewRequest(http.MethodHead, rawURL, nil)
 	if err != nil {
 		return 0, err
 	}
-	if ls.helper.ynison != nil {
-		reqh.Header.Set("Authorization", "OAuth "+ls.helper.ynison.token)
+	if auth != "" {
+		reqh.Header.Set("Authorization", "OAuth "+auth)
 	}
 	resp, err := ls.helper.http.Do(reqh)
 	if err != nil {
@@ -240,7 +240,7 @@ func (ls *liveServer) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	// players would otherwise consume the whole track in a split second and
 	// the plugin's playback watcher never observes PLAYING.
 	if ls.throttle && pl.durationMS > 0 {
-		rate := float64(total) / (float64(pl.durationMS) / 1000.0)
+		rate := float64(size) / (float64(pl.durationMS) / 1000.0)
 		if rate > 0 {
 			const chunk = 8192
 			buf := make([]byte, chunk)
@@ -252,7 +252,9 @@ func (ls *liveServer) serveHTTP(w http.ResponseWriter, r *http.Request) {
 				}
 				rn, err := body.Read(buf[:n])
 				if rn > 0 {
-					w.Write(buf[:rn])
+					if _, err := w.Write(buf[:rn]); err != nil {
+						return
+					}
 					cr.sent += int64(rn)
 					if cr.sent-cr.lastEmit >= 65536 {
 						cr.onBytes(cr.sent)

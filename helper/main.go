@@ -193,6 +193,8 @@ func (h *helper) sendResponse(req *request, ok bool, data any, err *ipcError) {
 		resp.Err = err
 	}
 	b, _ := json.Marshal(resp)
+	h.mu.Lock()
+	defer h.mu.Unlock()
 	h.out.Write(b)
 	h.out.WriteByte('\n')
 	h.out.Flush()

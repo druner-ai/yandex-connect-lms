@@ -90,8 +90,8 @@ func fileInfoSign(trackID, quality, codecsJoined, transport string) (int64, stri
 	return ts, sig[:len(sig)-1] // strip trailing '='
 }
 
-func (h *helper) fetchFileInfo(trackID, quality string) (*fileInfoResponse, error) {
-	if h.ynison == nil || h.ynison.token == "" {
+func (h *helper) fetchFileInfo(trackID, quality, auth string) (*fileInfoResponse, error) {
+	if auth == "" {
 		return nil, fmt.Errorf("not authorized")
 	}
 	codecs := []string{"flac", "mp3"}
@@ -111,7 +111,7 @@ func (h *helper) fetchFileInfo(trackID, quality string) (*fileInfoResponse, erro
 		return nil, err
 	}
 	reqh.Header.Set("X-Yandex-Music-Client", desktopClientUA)
-	reqh.Header.Set("Authorization", "OAuth "+h.ynison.token)
+	reqh.Header.Set("Authorization", "OAuth "+auth)
 	resp, err := h.http.Do(reqh)
 	if err != nil {
 		return nil, fmt.Errorf("get-file-info: %w", err)
@@ -224,6 +224,19 @@ func (s *cdnSource) Open(offset int64) (io.ReadCloser, error) {
 		resp.Body.Close()
 		return nil, fmt.Errorf("cdn: HTTP %d", resp.StatusCode)
 	}
+	// A 200 response to a range request starts at byte zero. Never
+	// feed it to a decoder (or a CTR reader) as if it started at offset.
+	if offset > 0 {
+		if resp.StatusCode == http.StatusPartialContent {
+			if !strings.HasPrefix(resp.Header.Get("Content-Range"), fmt.Sprintf("bytes %d-", offset)) {
+				resp.Body.Close()
+				return nil, fmt.Errorf("cdn: unexpected Content-Range")
+			}
+		} else if _, err := io.CopyN(io.Discard, resp.Body, offset); err != nil {
+			resp.Body.Close()
+			return nil, err
+		}
+	}
 	return resp.Body, nil
 }
 
@@ -240,7 +253,7 @@ type encrawSource struct {
 }
 
 func (s *encrawSource) Open(offset int64) (io.ReadCloser, error) {
-	raw, err := (&cdnSource{url: s.url, token: s.token, size: s.size, ctype: s.ctype}).Open(0)
+	raw, err := (&cdnSource{url: s.url, token: s.token, size: s.size, ctype: s.ctype}).Open(offset)
 	if err != nil {
 		return nil, err
 	}

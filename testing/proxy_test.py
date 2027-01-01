@@ -5,7 +5,9 @@ from urllib import request as urlreq
 
 HELPER = "helper/yandex-connect"
 MANIFEST = "fixtures/manifest.json"
-SRC = "fixtures/audio/t16.flac"
+from pathlib import Path
+manifest = Path(MANIFEST)
+SRC = manifest.parent / next(t["path"] for t in json.loads(manifest.read_text())["queue"] if t["id"] == "q1")
 
 proc = subprocess.Popen(
     [HELPER, "--state-dir", "/tmp/yc-proxy-test", "--fixture-manifest", MANIFEST],
@@ -47,7 +49,7 @@ def get(url, headers=None):
 def sha(b):
     return hashlib.sha256(b).hexdigest()
 
-print(f"prepared handle={handle} size={size} url={url}")
+print(f"prepared size={size}")
 
 # 1. full GET
 st, h, body = get(url)

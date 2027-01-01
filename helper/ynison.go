@@ -135,7 +135,7 @@ type ynisonStatus struct {
 	// int64 fields arrive as JSON strings (proto3 JSON convention)
 	ProgressMS    string         `json:"progress_ms"`
 	DurationMS    string         `json:"duration_ms"`
-	Paused        bool           `json:"paused"`
+	Paused        *bool          `json:"paused"`
 	PlaybackSpeed float64        `json:"playback_speed"`
 	Version       *ynisonVersion `json:"version"`
 }
@@ -197,9 +197,7 @@ func ynisonFullStateRequest(deviceID, title string, active bool, status *ynisonS
 		}
 		playerState = map[string]any{"status": playerStatus}
 	} else {
-		// Cold-start registration only: declare an empty queue so the
-		// server has our baseline (active confirmation omits it — absence
-		// means "no queue change" in proto3).
+		// Cold-start registration only: declare a complete empty queue.
 		playerState["playerQueue"] = map[string]any{
 			"entityType":           "VARIOUS",
 			"currentPlayableIndex": -1,
@@ -421,7 +419,7 @@ func (c *ynisonClient) run() error {
 		return fmt.Errorf("ynison state dial: %w", err)
 	}
 	c.mu.Lock()
-	c.ws = conn
+	c.state = nil
 	c.mu.Unlock()
 	defer func() {
 		c.mu.Lock()
@@ -439,17 +437,19 @@ func (c *ynisonClient) run() error {
 		return err
 	}
 
-	// Keepalive pings: the server answers every ping with a PONG and keeps
-	// the session alive while pings flow (verified by the /tmp/ynprobe probe).
-	// Start it UNCONDITIONALLY — if the redirect response omits
-	// keep_alive_params, fall back to the default 60s, otherwise the
-	// connection goes radio-silent and the server eventually closes it
-	// (close 1005) or our own watchdog would have to kill it.
+	// Do not expose a writable WS before registration has finished.
+	c.mu.Lock()
+	c.ws = conn
+	c.mu.Unlock()
+
+	// Pings are scoped to this socket. A reconnect must not leak a ticker.
 	ka := 60
 	if redir.KeepAlive != nil && redir.KeepAlive.TimeSeconds > 0 {
 		ka = redir.KeepAlive.TimeSeconds
 	}
-	go c.keepAlive(conn, time.Duration(ka)*time.Second)
+	done := make(chan struct{})
+	defer close(done)
+	go c.keepAlive(conn, time.Duration(ka)*time.Second, done)
 
 	for {
 		select {
@@ -459,9 +459,7 @@ func (c *ynisonClient) run() error {
 		}
 		// NOTE: no read deadline here. The server pushes frames only on
 		// state changes and can stay silent for a long time; a hard
-		// deadline (previously 2 minutes) is both unnecessary — keepalive
-		// pings every 60s are answered with PONGs (verified by probe) —
-		// and harmful when the ping path hiccups: it killed healthy idle
+		// deadline (previously 2 minutes) killed healthy idle
 		// sessions with "i/o timeout", the reconnect thrash then got the
 		// device kicked with 400090001 go-away. Dead peers are detected by
 		// TCP keepalive and the server's own close.
@@ -496,12 +494,14 @@ func (c *ynisonClient) run() error {
 	}
 }
 
-func (c *ynisonClient) keepAlive(conn *websocket.Conn, interval time.Duration) {
+func (c *ynisonClient) keepAlive(conn *websocket.Conn, interval time.Duration, done <-chan struct{}) {
 	t := time.NewTicker(interval)
 	defer t.Stop()
 	for {
 		select {
 		case <-c.stopCh:
+			return
+		case <-done:
 			return
 		case <-t.C:
 			conn.WriteControl(websocket.PingMessage, nil, time.Now().Add(10*time.Second))
@@ -524,6 +524,9 @@ func (c *ynisonClient) send(req ynisonRequest) error {
 		return fmt.Errorf("ynison: not connected")
 	}
 	b, _ := json.Marshal(req)
+	if err := conn.SetWriteDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		return err
+	}
 	return conn.WriteMessage(websocket.TextMessage, b)
 }
 

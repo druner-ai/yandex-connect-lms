@@ -186,7 +186,7 @@ func (fs *fixtureServer) find(id string) (fixtureTrack, bool) {
 func (fs *fixtureServer) prepare(t fixtureTrack) (string, error) {
 	fs.mu.Lock()
 	defer fs.mu.Unlock()
-	handle := fmt.Sprintf("h%d-%s", os.Getpid(), t.ID)
+	handle := fmt.Sprintf("h%s-%s", newRequestID(), t.ID)
 	fs.handles[handle] = &preparedTrack{track: t, path: t.Path}
 	return handle, nil
 }
@@ -337,7 +337,7 @@ func (fs *fixtureServer) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	// otherwise "play" a 20s fixture in a split second). Headers are
 	// always sent immediately; only the body is throttled.
 	if fs.throttle && pt.track.DurationMS > 0 {
-		rate := float64(end-start+1) / (float64(pt.track.DurationMS) / 1000.0)
+		rate := float64(size) / (float64(pt.track.DurationMS) / 1000.0)
 		if rate > 0 {
 			const chunk = 8192
 			buf := make([]byte, chunk)
@@ -349,7 +349,9 @@ func (fs *fixtureServer) serveHTTP(w http.ResponseWriter, r *http.Request) {
 				}
 				rn, err := f.Read(buf[:n])
 				if rn > 0 {
-					w.Write(buf[:rn])
+					if _, err := w.Write(buf[:rn]); err != nil {
+						return
+					}
 					cr.sent += int64(rn)
 					if cr.sent-cr.lastEmit >= 65536 {
 						cr.onBytes(cr.sent)
