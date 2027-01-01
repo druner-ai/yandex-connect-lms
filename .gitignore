@@ -8,3 +8,4 @@ testing/lyrionmusicserver-9.0.3.tgz
 helper/yandexconnect
 packaging/stage2/
 research/ynison/
+__pycache__/
