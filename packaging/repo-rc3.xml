@@ -2,7 +2,7 @@
 <extensions>
   <plugins>
     <plugin name="YandexConnect" creator="Andrei Tochenyi" email="druner@gmail.com"
-            minTarget="9.0" maxTarget="*" sha="80496445325ada9edaa05006d1e139d031dd1941"
+            minTarget="9.0" maxTarget="*" sha="9c65b6adc5ce348b58c72129bdc5eb9ae01a4ec5"
             url="https://hermes.tochenyi.ru/ycrepo-rc3/YandexConnect-0.0.26.zip"
             version="0.0.26">
       <title lang="EN">YandexConnect</title>

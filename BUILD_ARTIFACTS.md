@@ -5,21 +5,20 @@
 | артефакт | содержимое |
 |---|---|
 | `YandexConnect-<VERSION>.zip` | релизная: plugin-код, helper, HTML, strings — БЕЗ тестового аудио и manifest |
-| `YandexConnect-<VERSION>-diagnostic.zip` | диагностическая: + `fixtures/manifest.json` + `fixtures/audio/{t16.flac,t24.flac,tmp3.mp3}` |
+| `YandexConnect-<VERSION>-diagnostic.zip` | диагностическая: + `fixtures/manifest.json` + `fixtures/audio/{t60a.flac,t60b.flac,t60c.mp3,t16.flac,t24.flac,tmp3.mp3}` |
 
-Фикстуры — собственные сигналы (440+554 Гц, −18 dBFS, плавные
-fade-переходы, 20 с). Тестовые FLAC в релизную сборку НЕ входят.
+Фикстуры — собственные сигналы; q1–q3 для RT-проверок по 60 с. Тестовые FLAC в релизную сборку НЕ входят.
 
 ## 2. Сборка
 
 ```bash
-make helper VERSION=0.0.11     # статический Go-хелпер linux/amd64 (CGO=0, docker golang:1.22-alpine)
-make package VERSION=0.0.11    # оба ZIP в packaging/
-make verify  VERSION=0.0.11    # структурная проверка обоих ZIP
+make helper VERSION=0.0.26     # статический Go-хелпер linux/amd64 (CGO=0, docker golang:1.22-alpine)
+make package VERSION=0.0.26    # оба ZIP в packaging/
+make verify  VERSION=0.0.26    # структурная проверка обоих ZIP
 make repo REPO_URL=https://... # repo.xml (только при реальном URL)
 ```
 
-## 3. Режимы helper (0.0.11)
+## 3. Режимы helper
 
 - `--fixture-manifest <path>` — ЯВНО включает fixture-режим.
   Авто-fallback в live исключён; при ошибке — `fixture_error` и
@@ -31,8 +30,10 @@ make repo REPO_URL=https://... # repo.xml (только при реальном 
   Провайдер при ошибке fixture не запрашивается.
 - относительные пути — от каталога манифеста (не cwd).
 - `--fixture-throttle` — realtime-отдача (диагностические
-  playback-тесты), включается префом `fixture_realtime` (только
-  diagnostic-сборка).
+  playback-тесты), включается префом `fixture_realtime` для null-выхода.
+  В live и при `PROFILE=rt` этот преф должен быть выключен. В профиле RT
+  скорость задаёт PCM-приёмник (стерео S32, 44,1 кГц, 352800 байт/с),
+  а не второй ограничитель по среднему битрейту сжатого файла.
 
 ## 4. Хеши (заполняются после сборки)
 
@@ -140,13 +141,15 @@ F1-F8: ownership state machine, latest-wins, pending latch, QueueGuard-сесс�
 унифицированный _launch_prepared, тест-хуки fixture. НЕ публиковался, на
 прод не устанавливался. См. OWNERSHIP_FIX_REPORT.md / OWNERSHIP_REGRESSION_TESTS.md.
 
-## 0.0.26 (01.01.2027) — Handoff Hold + протокольные фиксы F1-F5
+## 0.0.26 (01.01.2027) — RC, передача и владение плеером
+
 | Артефакт | SHA-256 | SHA-1 |
 |---|---|---|
-| YandexConnect-0.0.26.zip (release) | 8ff5c5c1e22f92d2902ec250ad59e8ff180378cbb65a42882e57a6ab554a71ec | 80496445325ada9edaa05006d1e139d031dd1941 |
+| YandexConnect-0.0.26.zip (release) | 8765a0001c487e39496bd8557ba7fc5a70408ebc0b5888b4150b26090165d916 | 9c65b6adc5ce348b58c72129bdc5eb9ae01a4ec5 |
+| YandexConnect-0.0.26-diagnostic.zip (стенд, fixture) | d96e138b6ccc5e35c2a73c17c75c0dd50ad348686b8a02dd861c0a94c14c12a8 | 68a005ba4021baebdfcdb13f1c8b4985a224b772 |
 
-H1-H5 (hold-фиксы хэндоффа) + F1-F5 (пост-валидация Astra 6.3):
-F1 идентичность deviceID, F2 jump-noplay без старта, F3 без автоматического
-INTERCEPT_EAGER, F4 достоверный heartbeat, F5 UUID4-rid/WEB/ts=0.
-Диагностический zip — стенд. RC-репо: packaging/repo-rc3.xml.
-ВАЖНО: sha1 считается от фактически публикуемого ZIP (недетерминизм сборки).
+Отложенная передача, подтверждение Range и позиции, защита локального
+выбора, восстановление очереди без запуска, контроль IPC и транспорта.
+Для `packaging/repo-rc3.xml` используется SHA-1 **release**, не diagnostic.
+После `make package` или `make verify` сверить суммы заново: ZIP содержит
+временные метки. Сборки не публиковались в GitHub Releases.
